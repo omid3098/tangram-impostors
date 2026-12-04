@@ -2,6 +2,8 @@
 
 **Tangram 6+1** cuts empty transparent overdraw on octahedral tree impostors with 1 to 3 stacked trapezoids (2 to 6 triangles per tree) and **Far1**, a 1-triangle level of detail for trees under 18 pixels tall on screen.
 
+**[Try the live WebGL2 demo](https://www.omid-saadat.com/demos/tangram-impostors/?lang=en&theme=dark)** · **[Read the interactive write-up and engine recipe](https://www.omid-saadat.com/writing/tangram-impostors/)** ([فارسی](https://www.omid-saadat.com/writing/tangram-impostors-fa/))
+
 ![Tangram cutout fitted around a tree silhouette in the WebGL2 demo](docs/cover.jpg)
 
 ## Quickstart
