@@ -7,7 +7,7 @@ import {
   STAR_RADIUS_UV, STAR_RAYS, STRIPS_ROWS, TANGRAM_BAND_MIN,
   TANGRAM_FAR_MAX, TANGRAM_FAR_MIN, TILE_GUTTER, TILE_SIZE, type CutoutPoint as Point, type CutoutPolygon as Polygon, type SpeciesId, type TangramQualitySummary,
 } from '../src/core/types';
-import { fitTangram as fitAdaptive, verifyExactBoxUnionCoverage, type ClosedBox, type FitWitness } from './adaptive-fit';
+import { fitTangram as fitAdaptive, orientation, verifyExactBoxUnionCoverage, type ClosedBox, type FitWitness } from './adaptive-fit';
 import { isHemiBasisTangramRow, selectTangramRow, tangramHorizonRowSegment, tangramRowView, selectViewTriangle } from '../src/core/octahedral';
 import { decodeGuardedTriangle, decodeLegacyShapes, triangleMinAngleDeg, validateTangramRowBytes, validateAtlasCertificate, FINE_ALPHA_CAPS } from '../src/core/cutout-layout';
 import { LEGACY_CUTOUT_CELLS, TANGRAM_UPPER_ROWS, TANGRAM_UPPER_ROWS_PER_TIER } from '../src/core/types';
@@ -1756,13 +1756,17 @@ export const benchmarkViews = [5, 12, 22, 34, 48, 62, 74, 85].flatMap((el, i) =>
   return { ...selectTangramRow(dir, distance), el, dir, inverse: 1 / distance };
 }));
 
+function coversSample(triangles: Point[][], x: number, y: number) {
+  // Both triangles must agree on the side of a nearly collinear shared edge.
+  return triangles.some(t => t.every((p, i) => orientation(p, t[(i + 1) % 3], x, y) >= 0));
+}
+
 export function replayFrozen(bytes: Uint8Array, alpha: Uint8Array, depth: Uint8Array, clippedControl = false) {
   const mesh = validateTangramRowBytes(bytes, 0).row;
   if (!mesh || selectTangramRow(frozenDirection.toArray(), 1 / frozenInverse).rowIndex !== 2394) throw Error('Frozen row/mesh mismatch');
   const samples = physicalSamples(2394, frozenDirection, frozenInverse, alpha, depth, 256);
   const triangles = mesh.triangles.map(tri => tri.map(i => mesh.vertices[i]));
-  const misses = samples.filter(w => !triangles.some(t => t.every((p, i) => cross(p, t[(i + 1) % 3],
-    [w.x + (clippedControl ? 0.5 : 0), w.y]) >= 0))).length;
+  const misses = samples.filter(w => !coversSample(triangles, w.x + (clippedControl ? 0.5 : 0), w.y)).length;
   if (!samples.length || misses) throw Error('Frozen row 2394: ' + misses + ' of ' + samples.length + ' missed');
   return samples.length;
 }
@@ -1798,8 +1802,7 @@ export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId) {
       if (a[1] !== b[1]) slope = Math.max(slope, Math.abs((b[0] - a[0]) / (b[1] - a[1])));
     }
     const triPoints = mesh.triangles.map(tri => tri.map(i => mesh.vertices[i]));
-    const hits = (w: FitWitness) => triPoints.map(t => t.every((v, i) => cross(v, t[(i + 1) % 3], [w.x, w.y]) >= 0));
-    if (witnesses.some(w => !hits(w).some(Boolean))) throw Error('Uncovered representative pixel at row ' + row);
+    if (witnesses.some(w => !coversSample(triPoints, w.x, w.y))) throw Error('Uncovered representative pixel at row ' + row);
     let frozenPixels = 0;
     if (species === 'broadleaf' && row === 2394) {
       frozenPixels = replayFrozen(fit.bytes, atlas.albedoBytes, atlas.normalDepthBytes);

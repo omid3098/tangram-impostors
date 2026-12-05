@@ -151,7 +151,8 @@ async function bake(pilotOnly) {
   }
   const projections = [], summaries = [];
   for (const species of allSpecies) {
-    const rows = [...new Set([2394, api.benchmarkViews[56].rowIndex, api.benchmarkViews[41].rowIndex,
+    // Broadleaf 2163 has two reference samples on a nearly collinear shared edge.
+    const rows = [...new Set([2394, ...(species === 'broadleaf' ? [2163] : []), api.benchmarkViews[56].rowIndex, api.benchmarkViews[41].rowIndex,
       api.benchmarkViews[9].rowIndex, api.benchmarkViews[63].rowIndex, 3201, 3304,
       ...api.benchmarkViews.map(v => v.rowIndex), ...Array.from({ length: 13 }, (_, i) => (i * 253 + 117) % 3360)])];
     const t = performance.now(), results = await run(species, rows);

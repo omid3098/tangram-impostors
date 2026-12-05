@@ -59,7 +59,7 @@ function exactCross(a: Point, b: Point, x: number, y: number) {
 }
 const eps = Number.EPSILON
 const errDet = (u: number, v: number) => (Math.abs(u) + Math.abs(v)) * (8 * eps) + 8 * Number.MIN_VALUE
-function orientation(a: Point, b: Point, x: number, y: number) {
+export function orientation(a: Point, b: Point, x: number, y: number) {
   const u = (b[0] - a[0]) * (y - a[1]), v = (b[1] - a[1]) * (x - a[0])
   const d = u - v
   if (Math.abs(d) > errDet(u, v)) return Math.sign(d)
