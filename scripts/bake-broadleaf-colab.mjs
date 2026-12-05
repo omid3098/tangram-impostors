@@ -79,7 +79,8 @@ async function run() {
       (Math.tan(Math.PI / 10) * pose.distance * ((1 - 8 / 256) / 1.03)),
     hist64: histogram(views), hist85: histogram(views.filter(v => v.el === 85)), frozenChecks,
     minAngle: Math.min(...rows.map(r => r.angle)), minGuardAngle: Math.min(...rows.map(r => r.guardAngle)),
-    minClearanceUv: Math.min(...rows.map(r => r.clearance)), rowCount: rows.length, fineCertificateBytes };
+    minClearanceUv: Math.min(...rows.map(r => r.clearance)), rowCount: rows.length, fineCertificateBytes,
+    meanFitMsPerRow: rows.reduce((total, row) => total + row.fitMs, 0) / rows.length };
   const gates = { sky: summary.emptyReductionPct >= 26, trunk: summary.trunkReductionPct >= 16,
     lowerCrown: summary.lowerCrownReductionPct >= 25, crownTip: summary.apexOvershootPx < 4,
     adaptive: summary.hist64[3] <= 48 && summary.hist85[3] <= 4 };
@@ -87,6 +88,7 @@ async function run() {
   if (pilot) {
     writeFileSync(path('broadleaf-pilot.json'), JSON.stringify({ ...summary, gates }, null, 2));
     assert(Object.values(gates).every(Boolean), 'Pilot missed quality gates');
+    assert(summary.meanFitMsPerRow <= 45, 'Pilot exceeded 45 ms per row in the fitter');
     return;
   }
   const legacy = previous.cutoutLutGzipBase64 ? gunzipSync(Buffer.from(previous.cutoutLutGzipBase64, 'base64')) : Buffer.from(previous.lut, 'base64');

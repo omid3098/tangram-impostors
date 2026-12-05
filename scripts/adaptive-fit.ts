@@ -283,7 +283,8 @@ function profile(boxes: readonly ClosedBox[], pad: number) {
     const a = strips[i - 1], b = strips[i]
     if (!a || a.y1 < b.y0 || a.x1 < b.x0 || b.x1 < a.x0) components.push([(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2])
   }
-  return {rows, fine, strips, components, left, bottom, right, top, width: right - left, height: top - bottom}
+  return {rows, fine, strips, components, left, bottom, right, top, width: right - left, height: top - bottom,
+    bounds: new Map<number, number>(), edges: new Map<number, boolean>()}
 }
 type Profile = ReturnType<typeof profile>
 function inside(p: Point[], x: number, y: number) {
@@ -295,6 +296,14 @@ function inside(p: Point[], x: number, y: number) {
   return hit
 }
 function clearEdge(env: Profile, a: Point, b: Point) {
+  const key = id(a) * 65536 + id(b)
+  const known = env.edges.get(key)
+  if (known !== undefined) return known
+  const clear = checkEdge(env, a, b)
+  env.edges.set(key, clear)
+  return clear
+}
+function checkEdge(env: Profile, a: Point, b: Point) {
   const minY = Math.min(a[1], b[1]), maxY = Math.max(a[1], b[1])
   if (maxY <= env.bottom || minY >= env.top) return true
   const dx = b[0] - a[0], dy = b[1] - a[1]
@@ -391,6 +400,9 @@ type Cap = {bottom: number; top: number; bx?: number; tx?: number}
 type Chain = {p: Point[]; cost: number}
 // With the knot height fixed, each strip bounds its X by a linear inequality.
 function sideBound(env: Profile, v: Point, y: number, side: number) {
+  const key = (id(v) * 256 + y) * 2 + Number(side > 0)
+  const known = env.bounds.get(key)
+  if (known !== undefined) return known
   const ay = v[1], ax = side * v[0], dy = Math.abs(y - ay)
   let slope = -Infinity
   for (let i = 4 * Math.min(ay, y); i < 4 * Math.max(ay, y); i++) {
@@ -401,9 +413,14 @@ function sideBound(env: Profile, v: Point, y: number, side: number) {
     const far = y > ay ? s.y1 - ay : ay - s.y0
     const distance = delta > 0 ? near : far
     if (distance > 0) slope = Math.max(slope, delta / distance)
-    else if (delta > 0) return Infinity
+    else if (delta > 0) {
+      slope = Infinity
+      break
+    }
   }
-  return ax + slope * dy
+  const bound = ax + slope * dy
+  env.bounds.set(key, bound)
+  return bound
 }
 
 function shoulderChains(env: Profile, cap: Cap, side: number, chains: Chain[][], flat: boolean) {
@@ -728,10 +745,21 @@ function flatStemSeeds(env: Profile, offer: Offer) {
   }
   const left=sidePaths(-1), right=sidePaths(1)
   for (let n=5; n<=8; n++) for (let k=2; k<=n-2; k++) {
-    const pairs = left[k].flatMap(l => right[n-k].map(r => ({l,r,cost:l.cost+r.cost})))
-    pairs.sort((a,b)=>a.cost-b.cost)
-    let accepted=0
-    for (const {l,r} of pairs.slice(0,384)) {
+    const ls = left[k], rs = right[n-k].slice().sort((a,b) => a.cost - b.cost)
+    if (!rs.length) continue
+    // Merge the cost-ordered streams without materializing every pair. Scanning
+    // left sides in input order preserves the previous stable sort on cost ties.
+    const cursor = new Uint16Array(ls.length), heads = Float64Array.from(ls, l => l.cost + rs[0].cost)
+    let accepted = 0
+    for (let tries = 0; tries < 384; tries++) {
+      let at = -1, best = Infinity
+      for (let j = 0; j < heads.length; j++) if (heads[j] < best) {
+        at = j
+        best = heads[j]
+      }
+      if (at < 0) break
+      const l = ls[at], r = rs[cursor[at]++]
+      heads[at] = l.cost + (rs[cursor[at]]?.cost ?? Infinity)
       const fit=offer([...r.p,...l.p.slice().reverse()])
       if (fit && !fit.empty && ++accepted===6) break
     }
@@ -767,13 +795,15 @@ function polish(seed: Candidate, env: Profile, solve: ReturnType<typeof triangul
   const n = seed.p.length
   function moves(i: number, j: number, proposals: {a: Point; b: Point; cost: number}[]) {
     const p = best.p.slice(), prev = p[(i + n - 1) % n], next = p[(j + 1) % n]
-    const scored = proposals.map(proposal => {
-      p[i] = proposal.a; p[j] = proposal.b
-      return { ...proposal, score: objective ? objective(p, proposal.cost) : proposal.cost }
-    }).sort((u,v) => u.score - v.score)
     const limit = objective ? objective(best.p, best.area) : best.area
-    for (const {a, b, cost, score} of scored) {
-      if (!(score < limit)) break
+    const scored = []
+    for (const proposal of proposals) {
+      p[i] = proposal.a; p[j] = proposal.b
+      const score = objective ? objective(p, proposal.cost) : proposal.cost
+      if (score < limit) scored.push({ ...proposal, score })
+    }
+    scored.sort((u,v) => u.score - v.score)
+    for (const {a, b, cost} of scored) {
       if (!clearEdge(env, prev, a) || !clearEdge(env, b, next) || (i !== j && !clearEdge(env, a, b))) continue
       p[i] = a; p[j] = b
       if (n === 5 && p.some((v, k) => cross(p[(k + n - 1) % n], v, p[(k + 1) % n]) === 0)) continue

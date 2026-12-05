@@ -1787,9 +1787,10 @@ export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId, nea
     const witnesses = physicalSamples(row, dir, inverse, atlas.albedoBytes, atlas.normalDepthBytes, witnessSize);
     const fr = tangramRowView(row).frameIndices.map(i => frames[i] ??= proofFrame(atlas, i, cache));
     const boxes = continuousSupport(row, fr, witnesses, atlas, species === 'broadleaf' ? 8 : 4, limits);
-    const proofMs = performance.now() - start;
+    const fitStart = performance.now(), proofMs = fitStart - start;
     const fit = fitAdaptive(boxes, witnesses, { speciesHint: species, minAngleDeg: 18,
       smallerTriTolerance: species === 'broadleaf' ? (dir.y > 0.97 ? 0.015 : 0.006) : (dir.y > 0.97 ? 0.008 : 0.003) });
+    const fitMs = performance.now() - fitStart;
     const mesh = validateTangramRowBytes(fit.bytes, 0).row;
     if (!mesh || !fit.valid || mesh.minAngleDeg < 18 || fit.emptyTriangleCount) throw Error(species + ' invalid fit at row ' + row + ' empty=' + fit.emptyTriangleCount);
     if (mesh.triangles.some((face, i) => face.some((v, j) => v !== fit.triangles[i][j])) ||
@@ -1816,7 +1817,7 @@ export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId, nea
     return {
       row: index, certifiedMaxY: Math.max(...boxes.map(b => b.y1)), bytes: fit.bytes, triCount: mesh.triCount, area: mesh.nominalArea, support: fit.supportArea,
       witness: witnesses.length / witnessSize ** 2, opaque: witnesses.length, angle: mesh.minAngleDeg, guardAngle, aspect, slope,
-      clearance: audit.minClearanceUv, frozenPixels, proofMs, ms: performance.now() - start
+      clearance: audit.minClearanceUv, frozenPixels, proofMs, fitMs, ms: performance.now() - start
     };
   }
   return { bake };
