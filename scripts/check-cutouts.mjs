@@ -24,7 +24,13 @@ export async function makeTemp(prefix) {
 export async function withChrome(temp, runTask) {
   const gameCheck = process.env.USERPROFILE && join(process.env.USERPROFILE, '.agents', 'tools', 'gaming.py');
   if (gameCheck && await access(gameCheck).then(() => true, () => false)) {
-    execFileSync('python', [gameCheck, 'check'], { windowsHide: true, stdio: 'inherit' });
+    try {
+      execFileSync('python', [gameCheck, 'check'], { windowsHide: true });
+    } catch (error) {
+      if (error.status !== 3) throw error;
+      console.error('DEFERRED: League running');
+      process.exit(3);
+    }
   }
   const chrome = spawn(process.env.CHROME_PATH ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe', [
     '--headless=new', '--enable-gpu', '--use-angle=d3d11', '--remote-debugging-port=0',
@@ -335,8 +341,9 @@ function parseActiveTriangles(text) {
     ?? normalized.match(/(?:\b(2)-(?:tri|triangle)\b|کارت(?:\s+(?:کامل|پشتیبان))?\s+(2))/i)?.slice(1).find(Boolean));
 }
 
-async function inspectLive(names, sheet, parseCount) {
+async function inspectLive(views, sheet, parseCount) {
   const engine = window.__tangramDebug;
+  const sceneCanvas = document.querySelector('#viewport-host canvas');
   const rows = [];
   const pathCounts = new WeakMap();
   const paths = new WeakMap();
@@ -352,9 +359,11 @@ async function inspectLive(names, sheet, parseCount) {
     return clip.apply(this, args);
   };
   try {
-    for (const species of names) {
+    for (const { species, leftSteps, expected } of views) {
+      await engine.setState({ sceneMode: 'single', species, singleMethod: 'tangram', blend: true, parallax: true, wireframe: true, spin: false });
+      for (let i = 0; i < leftSteps; i++) sceneCanvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }));
       for (const blend of [true, false, true]) {
-        await engine.setState({ sceneMode: 'single', species, singleMethod: 'tangram', blend, parallax: true, wireframe: true, spin: false });
+        await engine.setState({ blend });
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const snapshot = engine.snapshot;
         const dialog = document.querySelector('.sheet-backdrop:not([hidden]) .sheet-dialog');
@@ -364,7 +373,7 @@ async function inspectLive(names, sheet, parseCount) {
         const diagnosticCount = diagnostics?.checkVisibility() ? parseCount(diagnostics.textContent) : null;
         const waste = dialog?.querySelector('.diag-sheet-item:last-child canvas') ?? document.querySelector('.step-card:last-child canvas');
         const displayedCount = step?.checkVisibility() ? parseCount(step.textContent) : null;
-        rows.push({ species, blend, active: snapshot.activeTriangles, tangram: snapshot.tangramActiveTriangles,
+        rows.push({ species, leftSteps, expected, blend, active: snapshot.activeTriangles, tangram: snapshot.tangramActiveTriangles,
           area: snapshot.currentShadedPct.tangram6, fallback: snapshot.tangramFallbackActive, reason: snapshot.tangramFallbackReason,
           lutBytes: snapshot.lutBytes, quality: snapshot.cutoutQuality ?? snapshot.tangramQuality,
           step: step?.textContent, displayedCount,
@@ -372,6 +381,7 @@ async function inspectLive(names, sheet, parseCount) {
           pipeline: dialog?.classList.contains('is-pipeline') ?? false, margin: margin?.checkVisibility() ? margin.textContent : null,
           verified: margin?.classList.contains('is-accent') ?? false, pipelineText: sheet === 'pipeline' ? dialog?.textContent : null });
       }
+      for (let i = 0; i < leftSteps; i++) sceneCanvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }));
     }
     return rows;
   } finally {
@@ -389,7 +399,7 @@ function verifyLive(report, sheet, lang) {
     assert.equal(lutBytes.tangram, 3360 * 20);
     assert.equal(lutBytes.far, 896 * 8);
     if (blend) {
-      assert([3, 4, 5, 6].includes(active));
+      assert.equal(active, item.expected, JSON.stringify(item));
       assert.equal(item.quality.totalRows, 3360);
       assert.equal(item.quality.certifiedModes, 'blend+parallax');
       assert(item.quality.minAngleDeg >= 18);
@@ -399,8 +409,9 @@ function verifyLive(report, sheet, lang) {
     }
     if (sheet === 'pipeline') {
       assert(item.pipeline && item.margin && item.verified === blend, JSON.stringify(item));
-      assert.match(item.pipelineText, /5×3360/);
-      assert.match(item.pipelineText, /2×896/);
+      const localized = item.pipelineText.replace(/[۰-۹]/g, digit => String(digit.charCodeAt(0) - 0x06f0));
+      assert.match(localized, /5×3360/);
+      assert.match(localized, /2×896/);
       assert.match(item.pipelineText, lang === 'en' ? /Blend.{0,8}Parallax/s : /ترکیب\s*\+\s*عمق/s);
     } else {
       assert.equal(item.pathCount, active, JSON.stringify(item));
@@ -591,6 +602,7 @@ async function main() {
     });
     console.log(JSON.stringify(report, null, 2));
     if (injectClip) {
+      verifyGpu(report);
       assert(report.certified.length === 1 && report.certified[0].missingSamples > 0, 'Clipped negative control must lose exact samples');
       process.exitCode = 1;
     } else if (mode === 'forest') verifyForest(report);
@@ -603,6 +615,11 @@ async function main() {
     const scenarios = api ? controls : [null];
     const report = [];
     for (const scenario of scenarios) {
+      if (scenario === 'fine-alpha' && api.bakedCutouts.broadleaf.fineCert.fineAlphaBlockCount === 0) {
+        report.push({ scenario, status: 'unavailable', reason: 'The production Broadleaf certificate contains no fine alpha blocks' });
+        process.exitCode = 1;
+        continue;
+      }
       const caseTemp = await makeTemp(scenario ?? mode);
       const plan = scenario ? tamperPlan(api, scenario) : null;
       const result = await withChrome(caseTemp, async ({ call, run, navigate }) => {
@@ -632,10 +649,17 @@ async function main() {
       assert.deepEqual(report, { before: 'broadleaf', after: 'windswept', rejection: 'AbortError', running: false, savedReport: null });
       console.log(JSON.stringify(report));
     } else {
+      const views = [
+        { species: 'broadleaf', leftSteps: 0, expected: 6 },
+        { species: 'conifer', leftSteps: 0, expected: 5 },
+        { species: 'conifer', leftSteps: 4, expected: 4 },
+        { species: 'conifer', leftSteps: 12, expected: 3 },
+        { species: 'windswept', leftSteps: 0, expected: 6 },
+      ];
       for (const lang of ['en', 'fa']) for (const sheet of ['', 'diagnostics', 'pipeline']) {
         await navigate(file, { lang }, sheet);
         await waitForApp(run);
-        const report = await run(`(${inspectLive})(${JSON.stringify(species)}, ${JSON.stringify(sheet)}, ${parseActiveTriangles})`, 120_000);
+        const report = await run(`(${inspectLive})(${JSON.stringify(views)}, ${JSON.stringify(sheet)}, ${parseActiveTriangles})`, 120_000);
         verifyLive(report, sheet, lang);
         console.log(JSON.stringify({ lang, sheet, report }));
       }

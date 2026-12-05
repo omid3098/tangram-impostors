@@ -17,6 +17,7 @@ type Pose = { id: string; dir: [number, number, number]; distance: number; width
 type Options = { blend?: boolean; parallax?: boolean; guard?: number; instanced?: boolean; phase?: [number, number] };
 type Region = { name: string; left: number; bottom: number; right: number; top: number };
 const size = 640;
+const clipShift = ' gl_Position.x += gl_Position.w * 1.25;';
 
 function pose(id: string, dir: THREE.Vector3, distance: number, width = size, height = size): Pose {
   return { id, dir: dir.toArray(), distance, width, height };
@@ -84,12 +85,15 @@ function measureView(renderer: THREE.WebGLRenderer, asset: TreeAsset, pose: Pose
   const target = new THREE.WebGLRenderTarget(width, height, { samples: 4, depthBuffer: false });
   const pixels = new Uint8Array(width * height * 4);
   const uniforms = api.createImpostorUniforms(asset, camera.position, true);
+  // Use one Card2 shader to count the same surviving samples for both geometry builds.
+  const referenceUniforms = base && regions ? v3.createImpostorUniforms(asset, camera.position, true) : uniforms;
   uniforms.uBlend.value = options.blend ?? true;
   uniforms.uParallax.value = options.parallax ?? true;
   const meshes: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>[] = [];
 
   function mesh(method: ImpostorMethod, style: 'black' | 'red' | 'union', clip = false) {
-    const source = method === 'card' ? api.createCard2Geometry
+    const materialApi = method === 'card' && regions ? v3 : api;
+    const source = method === 'card' ? materialApi.createCard2Geometry
       : method === 'tangram' ? api.createTangram6Geometry
         : { far1: createFar1Geometry, star: createStar16Geometry, strips: createStrips16Geometry }[method];
     const geometry = source(asset.cardHalfExtent);
@@ -97,7 +101,7 @@ function measureView(renderer: THREE.WebGLRenderer, asset: TreeAsset, pose: Pose
       geometry.setAttribute('aCardGuard', new THREE.InstancedBufferAttribute(new Float32Array([options.guard]), 1));
     }
     const guard = options.guard === undefined ? undefined : { value: options.guard };
-    const material = api.createImpostorMaterial(method, uniforms, undefined, guard);
+    const material = materialApi.createImpostorMaterial(method, method === 'card' ? referenceUniforms : uniforms, undefined, guard);
     material.depthTest = material.depthWrite = false;
     material.blending = THREE.NoBlending;
     material.fragmentShader = style === 'union'
@@ -106,7 +110,7 @@ function measureView(renderer: THREE.WebGLRenderer, asset: TreeAsset, pose: Pose
     if (clip) {
       const project = 'gl_Position = projectionMatrix * viewPosition;';
       if (!material.vertexShader.includes(project)) throw Error('Cannot inject clipping control');
-      material.vertexShader = material.vertexShader.replace(project, `${project} gl_Position.x += gl_Position.w * 1.25;`);
+      material.vertexShader = material.vertexShader.replace(project, project + clipShift);
     }
     const object = instance ? new THREE.InstancedMesh(geometry, material, 1) : new THREE.Mesh(geometry, material);
     if (object instanceof THREE.InstancedMesh) object.setMatrixAt(0, instance!);
@@ -132,6 +136,7 @@ function measureView(renderer: THREE.WebGLRenderer, asset: TreeAsset, pose: Pose
     const hash = regions ? referenceHash(pixels) : undefined;
     const candidate = mesh('tangram', 'black', injectClip);
     const missingSamples = draw(red, candidate);
+    if (injectClip) candidate.material.vertexShader = candidate.material.vertexShader.replace(clipShift, '');
     const probe = createVertexProbe(renderer, candidate.geometry, candidate.material, instance, Boolean(base));
     let vertices;
     try {
@@ -230,9 +235,10 @@ async function gpuCheck(injectClip = false) {
         if (injectClip) continue;
         for (const { pose, options, expected } of fallbackCases()) for (const instanced of [false, true]) {
           // At the two short viewports the tree is about one pixel high. Replay
-          // several subpixel alignments so the fallback check cannot pass vacuously.
+          // an eighth-pixel grid so narrow silhouettes cannot fall between probes.
+          const offsets = Array.from({ length: 8 }, (_, i) => (i - 4) / 8);
           const phases: [number, number][] = pose.width === 979
-            ? [[0, 0], [0.25, 0.25], [-0.25, 0.25], [0.25, -0.25], [-0.25, -0.25]] : [[0, 0]];
+            ? offsets.flatMap(x => offsets.map((y): [number, number] => [x, y])) : [[0, 0]];
           const replays = phases.map(phase => measureView(renderer, asset, pose, { ...options, instanced, phase }));
           const samples = replays.reduce((sum, replay) => sum + replay.samples, 0);
           const missingSamples = replays.reduce((sum, replay) => sum + replay.missingSamples, 0);
