@@ -7,6 +7,11 @@ import {
   STAR_RADIUS_UV, STAR_RAYS, STRIPS_ROWS, TANGRAM_BAND_MIN,
   TANGRAM_FAR_MAX, TANGRAM_FAR_MIN, TILE_GUTTER, TILE_SIZE, type CutoutPoint as Point, type CutoutPolygon as Polygon, type SpeciesId, type TangramQualitySummary,
 } from '../src/core/types';
+import { fitTangram as fitAdaptive, verifyExactBoxUnionCoverage, type ClosedBox, type FitWitness } from './adaptive-fit';
+import { isHemiBasisTangramRow, selectTangramRow, tangramHorizonRowSegment, tangramRowView, selectViewTriangle } from '../src/core/octahedral';
+import { decodeGuardedTriangle, decodeLegacyShapes, triangleMinAngleDeg, validateTangramRowBytes, validateAtlasCertificate, FINE_ALPHA_CAPS } from '../src/core/cutout-layout';
+import { LEGACY_CUTOUT_CELLS, TANGRAM_UPPER_ROWS, TANGRAM_UPPER_ROWS_PER_TIER } from '../src/core/types';
+import { selectFineBlocks } from './cutout-reference-depth';
 import { createProceduralTree } from '../src/core/trees';
 import { referenceDepth } from './cutout-reference-depth';
 import { denseHoldout } from './cutout-holdout';
@@ -172,26 +177,29 @@ function weightRegion(weights: Weights[]) {
   return {weights, order, witness};
 }
 
-function viewDomain(row: number, frames: Basis[]): Pose {
-  const view = cutoutRowView(row);
-  const isPole = isHemiBasisRow(row);
-  const corners = view.vertices.map(([u, v]) => new THREE.Vector3(u - v, 0, u + v - CUTOUT_CELLS));
+type AngularDomain = { upper?: Weights[]; t0?: number; t1?: number; sin?: Range };
+function viewDomain(row: number, frames: Basis[], domain?: AngularDomain): Pose {
+  const view = domain ? tangramRowView(row) : cutoutRowView(row);
+  const isPole = domain ? isHemiBasisTangramRow(row) : isHemiBasisRow(row);
+  const cells = domain ? CUTOUT_CELLS : LEGACY_CUTOUT_CELLS;
+  const near = row >= (domain ? TANGRAM_UPPER_ROWS_PER_TIER : CUTOUT_TRI_COUNT);
+  const corners = view.vertices.map(([u, v]) => new THREE.Vector3(u - v, 0, u + v - cells));
   // Octahedral coordinates are affine on each side of the x/z folds. Their
   // intersections bound every normalized view vector in the subtriangle.
   const [a, b, c] = view.frameCoords;
   const det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
   const weightAt = ([u, v]: number[]) => {
-    const x = u / 2 - a[0], y = v / 2 - a[1];
+    const x = u * ATLAS_CELLS / cells - a[0], y = v * ATLAS_CELLS / cells - a[1];
     const wb = (x * (c[1] - a[1]) - y * (c[0] - a[0])) / det;
     const wc = ((b[0] - a[0]) * y - (b[1] - a[1]) * x) / det;
     return [1 - wb - wc, wb, wc] as Weights;
   };
   const rounding = 2 * CUTOUT_VIEW_EPSILON;
-  const maxInverseDistance = 1 / (((row < CUTOUT_TRI_COUNT ? CUTOUT_FAR : CUTOUT_NEAR) - rounding) * radiusInCard);
+  const maxInverseDistance = 1 / (((near ? CUTOUT_NEAR : CUTOUT_FAR) - rounding) * radiusInCard);
   function make(vertices: Weights[], level: number): Pose {
     const points = vertices.map(weights => {
       const p = corners.reduce((sum, corner, i) => sum.addScaledVector(corner, weights[i]), new THREE.Vector3());
-      p.y = Math.max(0, CUTOUT_CELLS - Math.abs(p.x) - Math.abs(p.z));
+      p.y = Math.max(0, cells - Math.abs(p.x) - Math.abs(p.z));
       return p;
     });
     const eyePoints = [...points];
@@ -200,7 +208,7 @@ function viewDomain(row: number, frames: Basis[]): Pose {
       for (const key of ["x", "z"] as const) {
         if (a[key] * b[key] >= 0) continue;
         const p = a.clone().lerp(b, a[key] / (a[key] - b[key]));
-        p.y = Math.max(0, CUTOUT_CELLS - Math.abs(p.x) - Math.abs(p.z));
+        p.y = Math.max(0, cells - Math.abs(p.x) - Math.abs(p.z));
         eyePoints.push(p);
       }
     }
@@ -263,7 +271,7 @@ function viewDomain(row: number, frames: Basis[]): Pose {
     const pose: Pose = {
       ...weightRegion(weights),
       frames: frames.map(projection), eye: [
-        row < CUTOUT_TRI_COUNT ? 0 : 1 / ((CUTOUT_FAR + rounding) * radiusInCard), maxInverseDistance,
+        !near ? 0 : 1 / ((CUTOUT_FAR + rounding) * radiusInCard), maxInverseDistance,
       ], clips, children: [],
     };
     if (level > 0) {
@@ -274,12 +282,12 @@ function viewDomain(row: number, frames: Basis[]): Pose {
     return pose;
   }
   const rootWeights = view.vertices.map(weightAt);
-  return make([[1, 0, 0], [0, 1, 0], [0, 0, 1]], 4);
+  return make(domain?.upper ?? [[1, 0, 0], [0, 1, 0], [0, 0, 1]], domain ? 0 : 4);
 }
 
-function horizonDomain(row: number, frames: Basis[]): Pose {
-  const { start, end, near } = horizonRowSegment(row);
-  const { frameCoords } = cutoutRowView(row);
+function horizonDomain(row: number, frames: Basis[], domain?: AngularDomain): Pose {
+  const { start, end, near } = domain ? tangramHorizonRowSegment(row) : horizonRowSegment(row);
+  const { frameCoords } = domain ? tangramRowView(row) : cutoutRowView(row);
   // Enclose the Float32 tie margin on either side of a distance-tier boundary.
   const rounding = 2 * CUTOUT_VIEW_EPSILON;
   const eye: Range = [near ? 1 / ((CUTOUT_FAR + rounding) * radiusInCard) : 0,
@@ -324,7 +332,7 @@ function horizonDomain(row: number, frames: Basis[]): Pose {
     }
     return pose;
   }
-  return make(0, 1, [CUTOUT_MIN_SIN - rounding, 0], 4);
+  return make(domain?.t0 ?? 0, domain?.t1 ?? 1, domain?.sin ?? [CUTOUT_MIN_SIN - rounding, 0], domain ? 0 : 4);
 }
 
 function productLow(a: number, b: number, c: number, d: number) {
@@ -1132,7 +1140,7 @@ function sectorPoints(box: Polygon, a: Point, b: Point) {
   return clip(clip(box, p => cross(origin, a, p)), p => cross(origin, p, b));
 }
 
-function verify(spans: Span[], bytes: Uint8Array, shapes: ReturnType<typeof decodeShapes>, row: number, quality: Required<TangramQualitySummary>) {
+function verify(spans: Span[], bytes: Uint8Array, shapes: ReturnType<typeof decodeShapes>, row: number, quality: LegacyQuality) {
   const atZero = decodeTangramTriangles(bytes);
   if (!bytes[3] || atZero.length < 1 || atZero.length > 6) throw Error(`Invalid active triangle count at row ${row}: ${atZero.length}`);
   quality.activeTriangles += atZero.length;
@@ -1209,7 +1217,8 @@ export function prepareAtlas(species: SpeciesId) {
   return { albedoBytes, normalDepthBytes, certificate };
 }
 
-function emptyQuality(): Required<TangramQualitySummary> {
+type LegacyQuality = Required<Omit<TangramQualitySummary, 'certifiedModes' | 'fineCertificateBytes'>>;
+function emptyQuality(): LegacyQuality {
   return { minAngleDeg: 90, minAngleGuard48Deg: 90, minAngleGuard24Deg: 90,
     minAngleRuntimeGuardDeg: 90, maxTestedGuard: MAX_TESTED_GUARD, minActiveTriangles: 6, verifiedMsaaSamples: 4,
     maxAspect: 0, maxSlope: 0, sliverCount: 0, activeTriangles: 0, totalRows: 0 };
@@ -1295,4 +1304,576 @@ export function bakeSpecies(species: SpeciesId, atlas = prepareAtlas(species),
   }
   stats.examples.sort((a,b) => a.row-b.row);
   return { bytes, certificate: atlas.certificate, coverage, quality, stats };
+}
+
+export function prepareContinuousAtlas(species: SpeciesId, liveAlpha: Uint8Array, liveDepth: Uint8Array) {
+  const atlas = prepareAtlas(species);
+  for (const [a, d] of [[atlas.albedoBytes, atlas.normalDepthBytes], [liveAlpha, liveDepth]]) {
+    if (!validateAtlasCertificate(a, d, atlas.certificate).every(Boolean)) throw Error(species + ' coarse atlas rejected');
+  }
+  // The broad legacy envelope also covers other rasterizers. At a silhouette
+  // block use the two captured texel masks directly. The runtime validates
+  // this very certificate before using either the new or the legacy meshes.
+  for (let by = 0, i = 0; by < CERT_SIZE; by++) for (let bx = 0; bx < CERT_SIZE; bx++, i += 4) {
+    let mask = 0, lo = 255, hi = 0;
+    for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
+      const p = 4 * ((4 * by + y) * ATLAS_SIZE + 4 * bx + x) + 3;
+      if (atlas.albedoBytes[p] || liveAlpha[p]) mask |= 1 << (4 * y + x);
+      lo = Math.min(lo, atlas.normalDepthBytes[p], liveDepth[p]);
+      hi = Math.max(hi, atlas.normalDepthBytes[p], liveDepth[p]);
+    }
+    atlas.certificate[i] = mask & 255;
+    atlas.certificate[i + 1] = mask >> 8;
+    atlas.certificate[i + 2] = Math.max(atlas.certificate[i + 2], lo - 1);
+    atlas.certificate[i + 3] = Math.min(atlas.certificate[i + 3], hi + 1);
+  }
+  for (const [a, d] of [[atlas.albedoBytes, atlas.normalDepthBytes], [liveAlpha, liveDepth]]) {
+    if (!validateAtlasCertificate(a, d, atlas.certificate).every(Boolean)) throw Error(species + ' silhouette atlas rejected');
+  }
+  return { ...atlas, fine: selectFineBlocks(atlas.albedoBytes, atlas.normalDepthBytes, liveAlpha, liveDepth, atlas.certificate) };
+}
+type ContinuousAtlas = ReturnType<typeof prepareContinuousAtlas>;
+function proofFrame(atlas: ContinuousAtlas, tile: number, cache = warpCache()) {
+  const coarse = frameIntervals(atlas.certificate, tile);
+  const a = coarse.alpha.slice(), lo = new Uint8Array(a.length), hi = new Uint8Array(a.length);
+  const blocks = CERT_TILE_SIZE ** 2, offset = tile * blocks;
+  const alphaId = new Int32Array(blocks), depthId = new Int32Array(blocks);
+  for (let y = 0; y < TILE_SIZE; y++) for (let x = 0; x < TILE_SIZE; x++) {
+    const b = (y >> 2) * CERT_TILE_SIZE + (x >> 2), p = y * TILE_SIZE + x;
+    lo[p] = coarse.levels[0].lo[b]; hi[p] = coarse.levels[0].hi[b];
+  }
+  const pixel = (b: number, i: number) => ((b >> 6) * 4 + (i >> 2)) * TILE_SIZE + (b % 64) * 4 + (i & 3);
+  for (const record of atlas.fine.fineAlpha) {
+    const b = record.blockId - offset;
+    if (b < 0 || b >= blocks) continue;
+    alphaId[b] = record.blockId + 1;
+    for (let i = 0; i < 16; i++) a[pixel(b, i)] = Math.min(a[pixel(b, i)], FINE_ALPHA_CAPS[record.codes[i]]);
+  }
+  for (const record of atlas.fine.fineDepth) {
+    const b = record.blockId - offset;
+    if (b < 0 || b >= blocks) continue;
+    depthId[b] = -record.blockId - 1;
+    for (let i = 0; i < 16; i++) {
+      const j = 2 * (record.mode === 1 ? i : ((i >> 2) & 2) + ((i >> 1) & 1)), p = pixel(b, i);
+      lo[p] = Math.max(lo[p], record.bounds[j]); hi[p] = Math.min(hi[p], record.bounds[j + 1]);
+    }
+  }
+  return { coarse, a, lo, hi, alphaId, depthId, tile, cache, patchDepth: new Uint32Array(TILE_SIZE ** 2) };
+}
+type ProofFrame = ReturnType<typeof proofFrame>;
+const interp = (data: Uint8Array, p: number, dx: number, dy: number) => {
+  const q = p + TILE_SIZE;
+  return (1 - dy) * ((1 - dx) * data[p] + dx * data[p + 1]) + dy * ((1 - dx) * data[q] + dx * data[q + 1]);
+};
+
+// Each clipped bilinear cell has extrema at intersections of the grid with the
+// rectangle and at its corners. Expand filter coordinates by a full D3D11
+// subtexel (8 fraction bits); the weighted alpha sum reserves another byte.
+const samplePad = guard + 1 / (256 * TILE_SIZE);
+function fineRange(f: ProofFrame, depth: boolean, u: number, U: number, v: number, V: number, initial: number) {
+  const x = texel(u - samplePad), X = texel(U + samplePad), y = texel(v - samplePad), Y = texel(V + samplePad);
+  const ix = Math.floor(x), iX = Math.floor(X), iy = Math.floor(y), iY = Math.floor(Y);
+  if ((iX - ix + 1) * (iY - iy + 1) > 64) return initial;
+  const ids = depth ? f.depthId : f.alphaId;
+  let any = false;
+  for (let j = iy >> 2; !any && j <= ((iY + 1) >> 2); j++) for (let i = ix >> 2; i <= ((iX + 1) >> 2); i++) {
+    if (ids[j*CERT_TILE_SIZE+i]) { any = true; break; }
+  }
+  if (!any) return initial;
+  let low = 255, high = 0;
+  const maxima = depth ? f.hi : f.a;
+  for (let py = y; ; py = Math.min(Y, Math.floor(py) + 1)) {
+    const j = Math.floor(py), dy = py - j;
+    for (let px = x; ; px = Math.min(X, Math.floor(px) + 1)) {
+      const i = Math.floor(px), dx = px - i, p = j * TILE_SIZE + i;
+      high = Math.max(high, interp(maxima, p, dx, dy));
+      if (depth) low = Math.min(low, interp(f.lo, p, dx, dy));
+      if (px === X) break;
+    }
+    if (py === Y) break;
+  }
+  const value = depth ? (Math.max(initial >> 8, Math.max(0, Math.floor(low) - 1)) * 256 +
+    Math.min(initial & 255, Math.min(255, Math.ceil(high) + 1))) : Math.min(initial, high);
+  return value;
+}
+
+// For P=xR+yU and a frame axis A, S=A.E-k*A.P. Above the floor,
+// N=(AxF).(PxE) cancels both k terms before interval evaluation.
+function shiftedAlpha(frame: ProofFrame, p: Projection, x: number, X: number, y: number, Y: number, k: number, K: number, detailed: boolean, subtexel: boolean) {
+  const z = affineLow(p.f.r, p.f.u, x, X, y, Y) - guard, Z = affineHigh(p.f.r, p.f.u, x, X, y, Y) + guard;
+  const rawL = p.f.e[0] - productHigh(k, K, z, Z) - guard, rawH = p.f.e[1] - productLow(k, K, z, Z) + guard;
+  const l = Math.max(rawL, 0.15 * k - guard), L = Math.max(rawH, 0.15 * K + guard);
+  if (l < 1e-4) return 255;
+  const floored = rawL <= 0.15 * K + guard;
+  const ratioLow = (n: number) => 0.5 * n / (n < 0 ? l : L);
+  const ratioHigh = (n: number) => 0.5 * n / (n > 0 ? l : L);
+  function axis(axis: Axis, coeff: [Range, Range]) {
+    const ap = affineLow(axis.r, axis.u, x, X, y, Y) - guard, AP = affineHigh(axis.r, axis.u, x, X, y, Y) + guard;
+    const s = axis.e[0] - productHigh(k, K, ap, AP) - guard, S = axis.e[1] - productLow(k, K, ap, AP) + guard;
+    const h = ratioLow(s), H = ratioHigh(S);
+    const n = affineLow(coeff[0], coeff[1], x, X, y, Y) - guard, N = affineHigh(coeff[0], coeff[1], x, X, y, Y) + guard;
+    const u = 0.5 + (floored ? 0.5 * ap - productHigh(h, H, z, Z) : ratioLow(n)) - guard;
+    const U = 0.5 + (floored ? 0.5 * AP - productLow(h, H, z, Z) : ratioHigh(N)) + guard;
+    return { ap, AP, s, S, h, H, n, N, u, U };
+  }
+  const a = axis(p.r, p.x), b = axis(p.u, p.y);
+  if (outsideTile(a.u, a.U, b.u, b.U)) return 0;
+  // A tap after a rejected base UV never reaches the depth sampler.
+  const u = Math.max(-guard, a.u), U = Math.min(1 + guard, a.U), v = Math.max(-guard, b.u), V = Math.min(1 + guard, b.U);
+  let depth = depthRange(frame.coarse, u - samplePad, U + samplePad, v - samplePad, V + samplePad);
+  if (detailed) depth = fineRange(frame, true, u, U, v, V, depth);
+  const d = 2 * (depth >> 8) / 255 - 1 - 2 / 255, D = 2 * (depth & 255) / 255 - 1 + 2 / 255;
+  function shifted(q: ReturnType<typeof axis>): Range {
+    const shift = MAX_PARALLAX_SHIFT;
+    // Clamping an offset equals clamping the coupled shifted coordinate
+    // between base-shift and base+shift. Both forms contain the same point.
+    const raw = floored ? 0.5 * q.ap + productLow(q.h, q.H, d - Z, D - z) : ratioLow(q.n + productLow(d, D, q.s, q.S));
+    const RAW = floored ? 0.5 * q.AP + productHigh(q.h, q.H, d - Z, D - z) : ratioHigh(q.N + productHigh(d, D, q.s, q.S));
+    return [Math.max(q.u + clamp(productLow(q.h, q.H, d, D), -shift, shift),
+      clamp(0.5 + raw, q.u - shift, q.u + shift)) - guard,
+    Math.min(q.U + clamp(productHigh(q.h, q.H, d, D), -shift, shift),
+      clamp(0.5 + RAW, q.U - shift, q.U + shift)) + guard];
+  }
+  const [s, S] = shifted(a), [t, T] = shifted(b);
+  if (outsideTile(s, S, t, T)) return 0;
+  function alphaIn(s: number, S: number, t: number, T: number) {
+    if (outsideTile(s, S, t, T)) return 0;
+    const coarse = maxAlpha(frame.coarse, s - samplePad, S + samplePad, t - samplePad, T + samplePad);
+    return coarse && detailed ? fineRange(frame, false, s, S, t, T, coarse) : coarse;
+  }
+  const alpha = alphaIn(s, S, t, T);
+  if (!alpha || !detailed || (D - d) * Math.max(Math.abs(a.h), Math.abs(a.H), Math.abs(b.h), Math.abs(b.H)) < 2 / TILE_SIZE) return alpha;
+  // At a base-plane intersection u, the ray slope is (E.r - k*(2u-1))/(2E.f).
+  // This eliminates the shared card position from the numerator and denominator.
+  // When the shader's denominator floor is active the original slope still encloses it.
+  function slopes(q: typeof a, axis: Axis, l: number, h: number): Range {
+    if (floored || p.f.e[0] <= guard) return [q.h, q.H];
+    const n = axis.e[0] - productHigh(k, K, 2*l-1, 2*h-1) - 4*guard;
+    const N = axis.e[1] - productLow(k, K, 2*l-1, 2*h-1) + 4*guard;
+    return [Math.max(q.h, 0.5*n/(n<0 ? p.f.e[0] : p.f.e[1])-guard),
+      Math.min(q.H, 0.5*N/(N>0 ? p.f.e[0] : p.f.e[1])+guard)];
+  }
+  const i = clamp(Math.floor(u*TILE_SIZE),0,255), I = clamp(Math.floor(U*TILE_SIZE),0,255);
+  const j = clamp(Math.floor(v*TILE_SIZE),0,255), J = clamp(Math.floor(V*TILE_SIZE),0,255);
+  if ((I-i+1)*(J-j+1) > 160) return alpha;
+  const [hx,Hx] = slopes(a,p.r,u,U), [hy,Hy] = slopes(b,p.u,v,V);
+  const ax = Math.floor(hx*128), bx = Math.ceil(Hx*128), ay = Math.floor(hy*128), by = Math.ceil(Hy*128);
+  if (ax < -256 || ay < -256 || bx-ax >= 64 || by-ay >= 64) return alpha;
+  if (ax > 255 || ay > 255 || bx < ax || by < ay) return alpha;
+  const slopesKey = (((ax+256)*512+ay+256)*64+bx-ax)*64+by-ay;
+  let best = 0;
+  patches: for (let y = j; y <= J; y++) for (let x = i; x <= I; x++) {
+    best = Math.max(best, warpedPatch(frame,x,y,ax,bx,ay,by,slopesKey));
+    if (best >= alpha) break patches;
+  }
+  if (!subtexel || !best || X-x > 4.01/1024 || K-k > 0.04 || u-samplePad < TILE_GUTTER/TILE_SIZE ||
+      v-samplePad < TILE_GUTTER/TILE_SIZE || U+samplePad > 1-TILE_GUTTER/TILE_SIZE ||
+      V+samplePad > 1-TILE_GUTTER/TILE_SIZE) return Math.min(best,alpha);
+  // On one bilinear depth patch, baseUV + slope*depth is multi-affine.
+  // Its extrema occur at the corners, for the two slope bounds and the two
+  // validated depth fields. Enclose each patch before taking their union.
+  const lx=texel(u-samplePad), rx=texel(U+samplePad), ly=texel(v-samplePad), ry=texel(V+samplePad);
+  if ((Math.ceil(rx)-Math.floor(lx))*(Math.ceil(ry)-Math.floor(ly)) > 48) return Math.min(best,alpha);
+  const ceiling = Math.min(best,alpha);
+  best=0;
+  for (let j=Math.floor(ly); j<=Math.floor(ry); j++) for (let i=Math.floor(lx); i<=Math.floor(rx); i++) {
+    const x0=Math.max(lx,i), x1=Math.min(rx,i+1), y0=Math.max(ly,j), y1=Math.min(ry,j+1);
+    let L=Infinity,R=-Infinity,B=Infinity,top=-Infinity;
+    for (let c=0;c<4;c++) {
+      const px=c&1 ? x1 : x0, py=c&2 ? y1 : y0, at=j*TILE_SIZE+i;
+      const lo=2*interp(frame.lo,at,px-i,py-j)/255-1-2/255, hi=2*interp(frame.hi,at,px-i,py-j)/255-1+2/255;
+      const sx=(px+.5)/TILE_SIZE, sy=(py+.5)/TILE_SIZE;
+      L=Math.min(L,sx+productLow(hx,Hx,lo,hi));R=Math.max(R,sx+productHigh(hx,Hx,lo,hi));
+      B=Math.min(B,sy+productLow(hy,Hy,lo,hi));top=Math.max(top,sy+productHigh(hy,Hy,lo,hi));
+    }
+    const bounded=(a:number,p:number)=>clamp(a,(p+.5)/TILE_SIZE-MAX_PARALLAX_SHIFT,(p+.5)/TILE_SIZE+MAX_PARALLAX_SHIFT);
+    const error=samplePad+guard;
+    const minX=Math.max(s,bounded(L,x0)-error), maxX=Math.min(S,bounded(R,x1)+error);
+    const minY=Math.max(t,bounded(B,y0)-error), maxY=Math.min(T,bounded(top,y1)+error);
+    if(minX<=maxX && minY<=maxY) best=Math.max(best,alphaIn(minX,maxX,minY,maxY));
+    if(best>=ceiling) return ceiling;
+  }
+  return best;
+}
+
+// Conservative alpha for a full base-UV texel patch and two outward-rounded slope intervals.
+// Caching the complete domain makes the answer independent of which card box visits it first.
+function warpCache() {
+  const keys = new Float64Array(1 << 17).fill(-1);
+  return { keys, alpha: new Uint8Array(keys.length) };
+}
+function warpedPatch(f: ProofFrame, x: number, y: number, ax: number, bx: number, ay: number, by: number, slopesKey: number) {
+  const index = y*TILE_SIZE+x, cell = f.tile*65536+index, key = slopesKey*4194304 + cell;
+  const slot = (Math.imul(slopesKey ^ (slopesKey >>> 16),0x9e3779b1) ^ Math.imul(cell,0x85ebca6b)) >>> 15;
+  if (f.cache.keys[slot] === key) return f.cache.alpha[slot];
+  const u = x/TILE_SIZE-guard, U = (x+1)/TILE_SIZE+guard;
+  const v = y/TILE_SIZE-guard, V = (y+1)/TILE_SIZE+guard;
+  let bound = f.patchDepth[index];
+  if (!bound) {
+    const l=texel(u-samplePad), r=texel(U+samplePad), b=texel(v-samplePad), t=texel(V+samplePad);
+    let lo=255, hi=0;
+    for (let py=b;;py=Math.min(t,Math.floor(py)+1)) {
+      for (let px=l;;px=Math.min(r,Math.floor(px)+1)) {
+        const i=Math.floor(px), j=Math.floor(py), at=j*TILE_SIZE+i;
+        lo=Math.min(lo,interp(f.lo,at,px-i,py-j)); hi=Math.max(hi,interp(f.hi,at,px-i,py-j));
+        if(px===r) break;
+      }
+      if(py===t) break;
+    }
+    bound = 1 + 256*clamp(Math.floor(lo),0,255) + clamp(Math.ceil(hi),0,255);
+    f.patchDepth[index]=bound;
+  }
+  const low = 2*((bound-1)>>8)/255-1-2/255, high=2*((bound-1)&255)/255-1+2/255;
+  const h=ax/128,H=bx/128,k=ay/128,K=by/128;
+  const slices=Math.min(12, Math.max(1,Math.ceil((high-low)*TILE_SIZE*Math.min(Math.max(-h,H),Math.max(-k,K)))));
+  let value=0;
+  for(let n=0;n<slices;n++){
+    const d=low+(high-low)*n/slices,D=low+(high-low)*(n+1)/slices;
+    const offset=(v:number)=>clamp(v,-MAX_PARALLAX_SHIFT,MAX_PARALLAX_SHIFT);
+    const x0=u+offset(productLow(h,H,d,D))-guard, x1=U+offset(productHigh(h,H,d,D))+guard;
+    const y0=v+offset(productLow(k,K,d,D))-guard, y1=V+offset(productHigh(k,K,d,D))+guard;
+    if(!outsideTile(x0,x1,y0,y1)) value=Math.max(value,maxAlpha(f.coarse,x0-samplePad,x1+samplePad,y0-samplePad,y1+samplePad));
+    if(value>=255) break;
+  }
+  f.cache.keys[slot] = key;
+  f.cache.alpha[slot] = Math.min(255, Math.ceil(value));
+  return f.cache.alpha[slot];
+}
+
+function angularCover(row: number, n: number, bases: Basis[]) {
+  const poses: Pose[] = [];
+  if (row >= TANGRAM_UPPER_ROWS) {
+    const minSin = CUTOUT_MIN_SIN - 2 * CUTOUT_VIEW_EPSILON;
+    for (let a = 0; a < n; a++) for (let b = 0; b < n; b++) poses.push(horizonDomain(row, bases,
+      { t0: a / n, t1: (a + 1) / n, sin: [minSin * (b + 1) / n, minSin * b / n] }));
+  } else {
+    const w = (i: number, j: number): Weights => [1 - (i + j) / n, i / n, j / n];
+    for (let i = 0; i < n; i++) for (let j = 0; j < n - i; j++) {
+      poses.push(viewDomain(row, bases, { upper: [w(i, j), w(i + 1, j), w(i, j + 1)] }));
+      if (i + j + 1 < n) poses.push(viewDomain(row, bases, { upper: [w(i + 1, j), w(i + 1, j + 1), w(i, j + 1)] }));
+    }
+  }
+  return poses;
+}
+
+
+const frozenDirection = new THREE.Vector3(0.42214978036841666, 0.7328310297614472, 0.5336180701153911);
+const frozenInverse = 0.3285331926342575;
+function representative(row: number) {
+  const view = tangramRowView(row);
+  const inverse = row < TANGRAM_UPPER_ROWS_PER_TIER || (row >= TANGRAM_UPPER_ROWS && !tangramHorizonRowSegment(row).near)
+    ? 0.5 / CUTOUT_FAR : 0.5 * (1 / CUTOUT_FAR + 1 / CUTOUT_NEAR);
+  if (row < TANGRAM_UPPER_ROWS) return { dir: octUVToDir(view.gridU / ATLAS_CELLS, view.gridV / ATLAS_CELLS), inverse };
+  const { start, end } = tangramHorizonRowSegment(row), uv = start.lerp(end, 0.5);
+  const dir = octUVToDir(uv.x, uv.y).multiplyScalar(Math.sqrt(1 - (CUTOUT_MIN_SIN / 2) ** 2));
+  dir.y = CUTOUT_MIN_SIN / 2;
+  return { dir, inverse };
+}
+
+function physicalSamples(row: number, dir: THREE.Vector3, inverse: number, alpha: Uint8Array, depth: Uint8Array, size: number) {
+  const k = inverse / radiusInCard, view = selectViewTriangle(dir, 4);
+  const signed = dir.clone().normalize(), forward = dir.clone().setY(Math.max(0, dir.y)).normalize();
+  const upright = uprightCardBasis(forward), basis = isHemiBasisTangramRow(row) ? hemiOctaBasis(forward) : upright;
+  const samples = new Float32Array(size ** 2);
+  const read = (data: Uint8Array, tile: number, s: number, t: number) => {
+    const x = texel(s), y = texel(t), ix = Math.floor(x), iy = Math.floor(y), dx = x - ix, dy = y - iy;
+    const px = tile % ATLAS_GRID * TILE_SIZE + ix, py = (tile >> 3) * TILE_SIZE + iy;
+    const p = (py * ATLAS_SIZE + px) * 4 + 3, q = p + 4 * ATLAS_SIZE;
+    return (1 - dy) * ((1 - dx) * data[p] + dx * data[p + 4]) + dy * ((1 - dx) * data[q] + dx * data[q + 4]);
+  };
+  for (let i = 0; i < 3; i++) {
+    const tile = view.frameIndices[i], frame = frameBases[tile], weight = view.weights[i];
+    if (weight <= 0) continue;
+    const proj = (v: THREE.Vector3) => [v.dot(upright.right), v.dot(upright.up), v.dot(signed)];
+    const f = proj(frame.forward), r = proj(frame.right), u = proj(frame.up);
+    for (let j = 0; j < size; j++) for (let h = 0; h < size; h++) {
+      const x = (h + 0.5) * 2 / size - 1, y = (j + 0.5) * 2 / size - 1;
+      const z = x * f[0] + y * f[1], ap = x * r[0] + y * r[1], bp = x * u[0] + y * u[1];
+      const factor = 0.5 / Math.max(f[2] - k * z, 0.15 * k);
+      const sx = (r[2] - k * ap) * factor, sy = (u[2] - k * bp) * factor;
+      const a = 0.5 + 0.5 * ap - z * sx, b = 0.5 + 0.5 * bp - z * sy;
+      if (a < 0 || a > 1 || b < 0 || b > 1) continue;
+      const d = 2 * read(depth, tile, a, b) / 255 - 1;
+      const s = a + clamp(sx * d, -MAX_PARALLAX_SHIFT, MAX_PARALLAX_SHIFT), t = b + clamp(sy * d, -MAX_PARALLAX_SHIFT, MAX_PARALLAX_SHIFT);
+      if (s >= 0 && s <= 1 && t >= 0 && t <= 1) samples[j * size + h] += weight * read(alpha, tile, s, t);
+    }
+  }
+  const witnesses: FitWitness[] = [];
+  const xx = basis.right.dot(upright.right), xy = basis.right.dot(upright.up), yx = basis.up.dot(upright.right), yy = basis.up.dot(upright.up);
+  for (let i = 0; i < samples.length; i++) if (samples[i] >= A2C_ALPHA_MIN * 255) {
+    const x = (i % size + 0.5) / size - 0.5, y = (Math.floor(i / size) + 0.5) / size - 0.5;
+    witnesses.push({ x: 0.5 + xx * x + xy * y, y: 0.5 + yx * x + yy * y });
+  }
+  return witnesses;
+}
+
+function continuousSupport(row: number, fr: ProofFrame[], witnesses: FitWitness[], atlas?: ContinuousAtlas, fineSteps = 6) {
+  const bases = tangramRowView(row).frameIndices.map(i => frameBases[i]);
+  const root = angularCover(row, 1, bases)[0], coarse = angularCover(row, 2, bases);
+  let fine: Pose[][] | undefined;
+  function fineChildren() {
+    const groups: Pose[][] = [[], [], [], []], poses = angularCover(row, fineSteps, bases);
+    if (row >= TANGRAM_UPPER_ROWS) {
+      poses.forEach((p, i) => groups[2 * Number(i >= fineSteps**2/2) + Number(i % fineSteps >= fineSteps/2)].push(p));
+    } else {
+      let index = 0;
+      for (let i = 0; i < fineSteps; i++) for (let j = 0; j < fineSteps - i; j++) {
+        const assign = (offset: number) => {
+          const u = (i + offset) / fineSteps, v = (j + offset) / fineSteps;
+          groups[u > 0.5 ? 3 : v > 0.5 ? 2 : u + v > 0.5 ? 1 : 0].push(poses[index++]);
+        };
+        assign(1 / 3);
+        if (i + j + 1 < fineSteps) assign(2 / 3);
+      }
+    }
+    if (!groups.every(g => g.length === (fineSteps/2)**2)) throw Error('Incomplete angular subdivision');
+    return groups;
+  }
+  const threshold = A2C_ALPHA_MIN * 255 - 1.05; // filtered UNORM8 rounding plus weight/Float32 tie error
+  function possible(p: Pose, x: number, X: number, y: number, Y: number, k: number, K: number, details: boolean) {
+    if (p.clips?.some(a => affineHigh(a.r, a.u, x, X, y, Y) < -1 - 4 * guard || affineLow(a.r, a.u, x, X, y, Y) > 1 + 4 * guard)) return false;
+    const values = [255, 255, 255];
+    for (const i of p.order) {
+      values[i] = shiftedAlpha(fr[i], p.frames[i], x, X, y, Y, k, K, details, fineSteps >= 8);
+      if (p.weights.some(w => w[i] * values[i] >= threshold)) return true;
+      if (!p.weights.some(w => w[0]*values[0] + w[1]*values[1] + w[2]*values[2] >= threshold)) return false;
+    }
+    return true;
+  }
+  // Raster columns are only an inexpensive initial enclosure. Every part of
+  // its complement is either disproved continuously or added to the enclosure.
+  const unit = 1024, band = 4, length = 1536 / band, origin = -256;
+  const left = new Int16Array(length).fill(2048), right = new Int16Array(length).fill(-2048);
+  const bandOf = (y: number) => Math.floor((y - origin) / band);
+  for (const w of witnesses) {
+    const j = bandOf(w.y * unit), x = w.x * unit;
+    left[j] = Math.min(left[j], Math.floor(x)); right[j] = Math.max(right[j], Math.ceil(x));
+  }
+  // Warm-start each strip with actual samples from the tier extremes.
+  // The exterior still undergoes the same continuous rejection test.
+  if (atlas && row < TANGRAM_UPPER_ROWS) {
+    const view = tangramRowView(row);
+    for (const [u,v] of view.vertices) for (const k of root.eye) {
+      const dir = octUVToDir(u/CUTOUT_CELLS,v/CUTOUT_CELLS);
+      for (const w of physicalSamples(row,dir,k*radiusInCard,atlas.albedoBytes,atlas.normalDepthBytes,96)) {
+        const x = w.x*unit, y = w.y*unit;
+        for (let j = bandOf(y-2); j <= bandOf(y+2); j++) {
+          left[j] = Math.min(left[j],Math.floor(x));
+          right[j] = Math.max(right[j],Math.ceil(x));
+        }
+      }
+    }
+  }
+  const witnessLeft = left.slice(), witnessRight = right.slice();
+  function needs(x: number, y: number, n: number, fromLeft: boolean) {
+    for (let j = bandOf(y); j <= bandOf(y + n - 1); j++) if (fromLeft ? x < left[j] : x + n > right[j]) return true;
+    return false;
+  }
+  function retain(x: number, y: number, n: number, fromLeft: boolean) {
+    for (let j = bandOf(y); j <= bandOf(y + n - 1); j++) {
+      if (fromLeft) left[j] = Math.min(left[j], x); else right[j] = Math.max(right[j], x + n);
+    }
+  }
+  function refine(p: Pose, k: number, K: number, x: number, y: number, n: number, fromLeft: boolean) {
+    if (!needs(x, y, n, fromLeft)) return;
+    const a = 2 * x / unit - 1, b = 2 * (x + n) / unit - 1, c = 2 * y / unit - 1, d = 2 * (y + n) / unit - 1;
+    if (!possible(p, a, b, c, d, k, K, true)) return;
+    if (n <= 2) {
+      for (let j = 0; j < fineSteps; j++) if (possible(p, a, b, c, d, k + (K - k) * j / fineSteps, k + (K - k) * (j + 1) / fineSteps, true)) {
+        retain(x, y, n, fromLeft); break;
+      }
+    } else {
+      const h = n / 2, first = fromLeft ? x : x + h, second = fromLeft ? x + h : x;
+      refine(p, k, K, first, y, h, fromLeft); refine(p, k, K, first, y + h, h, fromLeft);
+      refine(p, k, K, second, y, h, fromLeft); refine(p, k, K, second, y + h, h, fromLeft);
+    }
+  }
+  function visit(x: number, y: number, n: number, candidates: number, fromLeft: boolean) {
+    const j0 = bandOf(y), j1 = bandOf(y + n - 1);
+    let inside = true, close = true;
+    for (let j = j0; j <= j1; j++) {
+      if (fromLeft ? x < left[j] : x + n > right[j]) inside = false;
+      if (x < witnessLeft[j] - 2 || x + n > witnessRight[j] + 2) close = false;
+    }
+    if (inside) return;
+    const a = 2 * x / unit - 1, b = 2 * (x + n) / unit - 1, c = 2 * y / unit - 1, d = 2 * (y + n) / unit - 1;
+    if (n > 16 && !possible(root, a, b, c, d, root.eye[0], root.eye[1], false)) return;
+    if (n <= 32) {
+      let surviving = 0;
+      for (let q = 0; q < 8; q++) {
+        if (!(candidates & (1 << q))) continue;
+        const p = coarse[q >> 1], [k, K] = p.eye, mid = (k + K) / 2;
+        const from = q & 1 ? mid : k, to = q & 1 ? K : mid;
+        if (!possible(p, a, b, c, d, from, to, n <= 8)) continue;
+        if (n <= 8 && !close) {
+          fine ??= fineChildren();
+          for (const child of fine[q >> 1]) {
+            if (!needs(x, y, n, fromLeft)) return;
+            refine(child, from, to, x, y, n, fromLeft);
+          }
+          continue;
+        }
+        surviving |= 1 << q;
+        // Already retaining this entire box; no other pose can enlarge it.
+        if (n === 1 || (close && n <= 4)) break;
+      }
+      candidates = surviving;
+      if (!candidates) return;
+    }
+    if (n === 1 || (close && n <= 4)) {
+      for (let j = j0; j <= j1; j++) { if (fromLeft) left[j] = Math.min(left[j], x); else right[j] = Math.max(right[j], x + n); }
+      return;
+    }
+    const h = n / 2;
+    const first = fromLeft ? x : x + h, second = fromLeft ? x + h : x;
+    visit(first, y, h, candidates, fromLeft); visit(first, y + h, h, candidates, fromLeft);
+    visit(second, y, h, candidates, fromLeft); visit(second, y + h, h, candidates, fromLeft);
+  }
+  // The upright card occupies [0,1]^2. All rotations at the pole fit in
+  // [-.25,1.25]^2. The domain endpoints also bound the float raster tolerance
+  // through the subsequent 1/1024 expansion.
+  for (const fromLeft of [true, false]) {
+    if (isHemiBasisTangramRow(row)) {
+      for (let y = origin; y < 1280; y += 512) for (let i = 0; i < 3; i++) visit(origin + (fromLeft ? i : 2 - i) * 512, y, 512, 255, fromLeft);
+    } else visit(0, 0, 1024, 255, fromLeft);
+  }
+  const boxes: ClosedBox[] = [];
+  for (let j = 0; j < length;) {
+    const start = j++;
+    while (j < length && left[j] === left[start] && right[j] === right[start]) j++;
+    if (left[start] <= right[start]) boxes.push({
+      x0: (left[start] - 1) / unit, x1: (right[start] + 1) / unit,
+      y0: (origin + start * band - 1) / unit, y1: (origin + j * band + 1) / unit
+    });
+  }
+  return boxes;
+}
+
+export const benchmarkViews = [5, 12, 22, 34, 48, 62, 74, 85].flatMap((el, i) => Array.from({ length: 8 }, (_, j) => {
+  const a = (j * 45 + 13.7 + 7.3 * i) * Math.PI / 180, e = el * Math.PI / 180;
+  const dir: [number, number, number] = [Math.sin(a) * Math.cos(e), Math.sin(e), Math.cos(a) * Math.cos(e)];
+  const distance = [2.78, 4.25, 7.35, 13][(j + i) % 4];
+  return { ...selectTangramRow(dir, distance), el, dir, inverse: 1 / distance };
+}));
+
+export function replayFrozen(bytes: Uint8Array, alpha: Uint8Array, depth: Uint8Array, clippedControl = false) {
+  const mesh = validateTangramRowBytes(bytes, 0).row;
+  if (!mesh || selectTangramRow(frozenDirection.toArray(), 1 / frozenInverse).rowIndex !== 2394) throw Error('Frozen row/mesh mismatch');
+  const samples = physicalSamples(2394, frozenDirection, frozenInverse, alpha, depth, 256);
+  const triangles = mesh.triangles.map(tri => tri.map(i => mesh.vertices[i]));
+  const misses = samples.filter(w => !triangles.some(t => t.every((p, i) => cross(p, t[(i + 1) % 3],
+    [w.x + (clippedControl ? 0.5 : 0), w.y]) >= 0))).length;
+  if (!samples.length || misses) throw Error('Frozen row 2394: ' + misses + ' of ' + samples.length + ' missed');
+  return samples.length;
+}
+
+export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId) {
+  const cache = warpCache();
+  const frames: ProofFrame[] = [];
+  function bake(row: number) {
+    const { dir, inverse } = representative(row);
+    if (selectTangramRow(dir.toArray(), 1 / inverse).rowIndex !== row) throw Error('Wrong representative for row ' + row);
+    const start = performance.now(), witnessSize = 96;
+    const witnesses = physicalSamples(row, dir, inverse, atlas.albedoBytes, atlas.normalDepthBytes, witnessSize);
+    const fr = tangramRowView(row).frameIndices.map(i => frames[i] ??= proofFrame(atlas, i, cache));
+    const boxes = continuousSupport(row, fr, witnesses, atlas, species === 'broadleaf' ? 8 : 4);
+    const proofMs = performance.now() - start;
+    const fit = fitAdaptive(boxes, witnesses, { speciesHint: species, minAngleDeg: 18,
+      smallerTriTolerance: dir.y > 0.97 ? 0.008 : 0.003 });
+    const mesh = validateTangramRowBytes(fit.bytes, 0).row;
+    if (!mesh || !fit.valid || mesh.minAngleDeg < 18 || fit.emptyTriangleCount) throw Error(species + ' invalid fit at row ' + row + ' empty=' + fit.emptyTriangleCount);
+    if (mesh.triangles.some((face, i) => face.some((v, j) => v !== fit.triangles[i][j])) ||
+      mesh.vertices.some(([x, y], i) => x !== fit.vertices[i][0] || y !== fit.vertices[i][1])) throw Error('S1/S2 decode disagreement at row ' + row);
+    const audit = verifyExactBoxUnionCoverage(mesh.vertices, mesh.triangles, boxes);
+    if (!audit.covered || audit.minClearanceUv <= 0) throw Error('Uncovered box at row ' + row);
+    let guardAngle = 90, aspect = 0, slope = 0;
+    for (const bin of [0, 1, 16, 64, 192, 384]) for (let i = 0; i < mesh.triCount; i++) {
+      const tri = decodeGuardedTriangle(mesh, i, bin)!;
+      const m = triangleMetrics(tri), angle = triangleMinAngleDeg(tri);
+      if (!(m.twiceArea > 0 && angle >= 18)) throw Error('Invalid guarded triangle at row ' + row);
+      aspect = Math.max(aspect, m.aspect); guardAngle = Math.min(guardAngle, angle);
+    }
+    for (let j = 0; j < mesh.boundary.length; j++) {
+      const a = mesh.vertices[mesh.boundary[j]], b = mesh.vertices[mesh.boundary[(j + 1) % mesh.boundary.length]];
+      if (a[1] !== b[1]) slope = Math.max(slope, Math.abs((b[0] - a[0]) / (b[1] - a[1])));
+    }
+    const triPoints = mesh.triangles.map(tri => tri.map(i => mesh.vertices[i]));
+    const hits = (w: FitWitness) => triPoints.map(t => t.every((v, i) => cross(v, t[(i + 1) % 3], [w.x, w.y]) >= 0));
+    if (witnesses.some(w => !hits(w).some(Boolean))) throw Error('Uncovered representative pixel at row ' + row);
+    let frozenPixels = 0;
+    if (species === 'broadleaf' && row === 2394) {
+      frozenPixels = replayFrozen(fit.bytes, atlas.albedoBytes, atlas.normalDepthBytes);
+    }
+    return {
+      row, bytes: fit.bytes, triCount: mesh.triCount, area: mesh.nominalArea, support: fit.supportArea,
+      witness: witnesses.length / witnessSize ** 2, opaque: witnesses.length, angle: mesh.minAngleDeg, guardAngle, aspect, slope,
+      clearance: audit.minClearanceUv, frozenPixels, proofMs, ms: performance.now() - start
+    };
+  }
+  return { bake };
+}
+
+
+export { encodeFineAtlasCertificate, decodeFineAtlasCertificate, validateLiveFineAtlasCertificate, decodeTangramTriangles } from '../src/core/cutout-layout';
+export { TANGRAM_TOTAL_ROWS, LEGACY_TOTAL_ROWS, LEGACY_LUT_WIDTH } from '../src/core/types';
+export { legacyCutoutRowForTangram } from '../src/core/octahedral';
+
+
+/** Compare the four methods on identical, physical Card2 sample centers. */
+export function auditLockedViews(species: SpeciesId, atlas: ReturnType<typeof cpuBakeAtlases>,
+  tangram: Uint8Array, legacy: Uint8Array, v2?: Uint8Array) {
+  const size = 256;
+  const coverage = {
+    testedViews: 0, totalOpaqueReferencePx: 0, tangram6CutoffPx: 0, tangramFar1CutoffPx: 0,
+    star16CutoffPx: 0, strips16CutoffPx: 0
+  };
+  const rows = [...benchmarkViews];
+  if (species === 'broadleaf') rows.push({
+    ...selectTangramRow(frozenDirection.toArray(), 1 / frozenInverse),
+    dir: frozenDirection.toArray(), inverse: frozenInverse, el: NaN
+  });
+  let v2Empty = 0, v3Empty = 0;
+  for (const view of rows) {
+    const dir = new THREE.Vector3(...view.dir), upright = uprightCardBasis(dir);
+    const pole = isHemiBasisTangramRow(view.rowIndex), card = pole ? hemiOctaBasis(dir) : upright;
+    const mesh = validateTangramRowBytes(tangram, view.rowIndex).row;
+    if (!mesh) throw Error('Invalid audit row ' + view.rowIndex);
+    const shapes = decodeLegacyShapes(legacy.subarray(44 * view.legacyRowIndex), pole);
+    const tris = mesh.triangles.map(tri => tri.map(i => mesh.vertices[i]));
+    const hit = (polys: Polygon[], w: FitWitness) => polys.some(t => t.every((p, i) => cross(p, t[(i + 1) % t.length], [w.x, w.y]) >= -1e-12));
+    const samples = physicalSamples(view.rowIndex, dir, view.inverse, atlas.albedoBytes, atlas.normalDepthBytes, size);
+    coverage.testedViews++; coverage.totalOpaqueReferencePx += samples.length;
+    for (const w of samples) {
+      coverage.tangram6CutoffPx += Number(!hit(tris, w));
+      coverage.tangramFar1CutoffPx += Number(!hit(shapes.far1, w));
+      coverage.star16CutoffPx += Number(!hit(shapes.star, w));
+      coverage.strips16CutoffPx += Number(!hit(shapes.strips, w));
+    }
+    if (v2 && Number.isFinite(view.el)) {
+      const old = decodeTangramTriangles(v2.subarray(view.legacyRowIndex * 60));
+      const seam = mesh.triangles.map((_, i) => decodeGuardedTriangle(mesh, i, 1)!);
+      const xx = card.right.dot(upright.right), xy = card.right.dot(upright.up), yx = card.up.dot(upright.right), yy = card.up.dot(upright.up);
+      for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) {
+        const x = (i + 0.5) / size - 0.5, y = (j + 0.5) / size - 0.5;
+        const w = { x: 0.5 + xx * x + xy * y, y: 0.5 + yx * x + yy * y };
+        v3Empty += Number(hit(seam, w)); v2Empty += Number(hit(old, w));
+      }
+      v2Empty -= samples.reduce((n, w) => n + Number(hit(old, w)), 0);
+      v3Empty -= samples.reduce((n, w) => n + Number(hit(seam, w)), 0);
+    }
+  }
+  if (coverage.tangram6CutoffPx || coverage.tangramFar1CutoffPx || coverage.star16CutoffPx || coverage.strips16CutoffPx)
+    throw Error(species + ' locked-view audit: ' + JSON.stringify(coverage));
+  return { coverage, seamGuardEmptyReduction: v2 ? 1 - v3Empty / v2Empty : null };
+}
+
+
+export function nominalV2Area(bytes: Uint8Array, row: number) {
+  const offset = row * CUTOUT_LUT_WIDTH * 4;
+  let area = 0;
+  for (let i = 0; i < 3; i++) {
+    const p = offset + 4 * (i + 1), height = bytes[offset + i + 1] - bytes[offset + i];
+    area += 0.5 * height * (bytes[p + 1] - bytes[p] + bytes[p + 3] - bytes[p + 2]) * BAND_SCALE ** 2;
+  }
+  return area;
 }

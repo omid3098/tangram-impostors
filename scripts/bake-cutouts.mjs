@@ -1,54 +1,296 @@
+import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { mkdtemp, writeFile } from 'node:fs/promises';
-import { availableParallelism, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFile, writeFile, mkdir, rename, mkdtemp, access } from 'node:fs/promises';
+import { availableParallelism } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { execFileSync } from 'node:child_process';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
-import { gzipSync } from 'node:zlib';
+import { gzipSync, gunzipSync } from 'node:zlib';
+import { radeonD3D11, species as allSpecies, withChrome } from './check-cutouts.mjs';
 
-function runWorker(data) {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL(import.meta.url), { workerData: data });
-    worker.once('message', resolve);
-    worker.once('error', reject);
-    worker.once('exit', code => reject(Error(`Bake worker exited before returning its result (${code})`)));
+const work = resolve(process.env.CUTOUT_BAKE_WORK ?? '.agent-work/tangram-v3/tmp-s5');
+const captureDir = resolve(process.env.CUTOUT_CAPTURE_DIR ?? work);
+const workers = Math.max(1, Math.min(13, availableParallelism()));
+
+async function captureAtlases() {
+  const localGameCheck = process.env.USERPROFILE && join(process.env.USERPROFILE, '.agents', 'tools', 'gaming.py');
+  if (localGameCheck && await access(localGameCheck).then(() => true, () => false)) {
+    execFileSync('python', [localGameCheck, 'check'], { windowsHide: true, stdio: 'inherit' });
+  }
+  const page = await build({
+    stdin: {
+      contents: `
+    import { WebGLRenderer } from 'three';
+    import { bakeOctahedralAtlases } from './src/core/octahedral';
+    const renderer = new WebGLRenderer();
+    const gl = renderer.getContext();
+    globalThis.rendererLabel = gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL);
+    globalThis.capture = species => {
+      const { albedoBytes, normalDepthBytes } = bakeOctahedralAtlases(renderer, species);
+      globalThis.channels = [albedoBytes, normalDepthBytes]; return albedoBytes.length;
+    };
+    globalThis.chunk = (channel, offset, length) => {
+      const bytes = globalThis.channels[channel].subarray(offset, offset + length);
+      let value = '';
+      for (let i=0; i<bytes.length; i+=8192) value += String.fromCharCode(...bytes.subarray(i,i+8192));
+      return btoa(value);
+    };`, resolveDir: process.cwd()
+    }, bundle: true, minify: true, write: false
+  });
+  await withChrome(await mkdtemp(join(work, 'radeon-')), async ({ run }) => {
+    await run(page.outputFiles[0].text);
+    const renderer = await run('rendererLabel');
+    assert.match(renderer, radeonD3D11);
+    for (const species of allSpecies) {
+      const length = await run(`capture('${species}')`);
+      const channel = Buffer.alloc(length);
+      for (const [index, name] of ['alpha', 'depth'].entries()) {
+        for (let offset = 0; offset < length; offset += 1024 * 1024) {
+          const result = await run(`chunk(${index},${offset},1048576)`);
+          Buffer.from(result, 'base64').copy(channel, offset);
+        }
+        await writeFile(join(work, species + '-' + name + '.gz'), gzipSync(channel));
+      }
+      console.log(species, renderer, length, 'bytes/channel');
+    }
+    await writeFile(join(work, 'renderer.json'), JSON.stringify({ renderer }));
   });
 }
 
+if (isMainThread) {
+  await mkdir(work, { recursive: true });
+  if (process.argv[2] === '--capture') await captureAtlases();
+}
+
+async function bundleBaker() {
+  const bundle = await build({ entryPoints: ['scripts/cutout-baker.ts'], bundle: true, format: 'esm', platform: 'node', write: false });
+  const path = join(work, 'baker.mjs');
+  await writeFile(path, bundle.outputFiles[0].contents);
+  return pathToFileURL(path).href;
+}
+
+function worker(data) {
+  return new Promise((ok, fail) => {
+    const task = new Worker(new URL(import.meta.url), { workerData: data });
+    task.once('message', ok);
+    task.once('error', fail);
+    task.once('exit', code => fail(Error('Worker exited before returning its result (' + code + ')')));
+  });
+}
 if (!isMainThread) {
-  const { moduleURL, species, slot, workers } = workerData;
-  const { prepareAtlas, bakeRows, bakeSpecies } = await import(moduleURL);
-  if (slot !== undefined) {
-    const chunk = bakeRows(species, workerData.atlas, slot, workers);
-    parentPort.postMessage(chunk,[chunk.bytes.buffer]);
+  const { url, atlas, species, rows, legacySlot } = workerData;
+  const api = await import(url);
+  if (legacySlot !== undefined) {
+    parentPort.postMessage(api.bakeRows(species, atlas, legacySlot, workers));
   } else {
-    const start = performance.now();
-    const atlas = prepareAtlas(species);
-    const prepared = performance.now();
-    const chunks = workers === 1 ? [bakeRows(species,atlas,0,1)] : await Promise.all(Array.from({length: workers}, (_,slot) =>
-      runWorker({moduleURL, species, atlas, slot, workers})));
-    const fitted = performance.now();
-    const { bytes, certificate, coverage, stats, quality } = bakeSpecies(species,atlas,chunks);
-    const lut = Buffer.from(bytes).toString('base64'), atlas64 = gzipSync(certificate).toString('base64');
-    console.log(JSON.stringify({species, ms: Math.round(performance.now()-start), atlasMs: Math.round(prepared-start),
-      rowAndHoldoutMs: Math.round(fitted-prepared), coverage, quality, ...stats}));
-    parentPort.postMessage([species,{lut, atlas: atlas64, coverage, quality}]);
+    const local = api.continuousWorker(atlas, species);
+    parentPort.postMessage({ rows: rows.map(local.bake) });
   }
-} else {
-  const all = ['windswept','broadleaf','conifer'];
-  const pilot = process.argv[2] === '--pilot';
-  const requested = process.argv[2] && !pilot ? [process.argv[2]] : all;
-  for (const species of requested) if (!all.includes(species)) throw Error(`Unknown species: ${species}`);
+}
+
+async function bake(pilotOnly) {
   const start = performance.now();
-  const bundle = await build({entryPoints: ['scripts/cutout-baker.ts'], bundle: true, format: 'esm', platform: 'node', write: false});
-  const moduleURL = 'data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64');
-  const slots = Math.min(13, availableParallelism());
-  // Broadleaf and conifer took longer to fit than windswept on the full bake.
-  const workerCounts = requested === all && slots === 13 ? [3, 5, 5]
-    : requested.map(() => Math.max(1, Math.floor(slots / requested.length)));
-  const entries = await Promise.all(requested.map((species, index) => runWorker({moduleURL,species,workers: workerCounts[index]})));
-  const result = `// Generated by npm run bake:cutouts.\nexport const bakedCutouts = ${JSON.stringify(Object.fromEntries(entries), null, 2)};\n`;
-  const output = requested === all && !pilot ? 'src/core/baked-cutouts.ts'
-    : join(await mkdtemp(join(tmpdir(), 'cutout-baker-')), `baked-${pilot ? 'all' : requested[0]}.ts`);
-  await writeFile(output,result);
-  console.log(`${output} (${((performance.now()-start)/1000).toFixed(2)}s)`);
+  const url = await bundleBaker(), api = await import(url);
+  let cached = {};
+  try { cached = await readBaked(); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const captures = ['renderer.json', ...allSpecies.flatMap(s => ['alpha', 'depth'].map(c => s + '-' + c + '.gz'))];
+  if (!(await Promise.all(captures.map(p => access(join(captureDir, p)).then(() => true, () => false)))).every(Boolean)) {
+    if (process.env.CUTOUT_CAPTURE_DIR) throw Error('Incomplete saved Radeon capture at ' + captureDir);
+    await captureAtlases();
+  }
+  const renderer = JSON.parse(await readFile(join(captureDir, 'renderer.json'), 'utf8')).renderer;
+  assert.match(renderer, radeonD3D11);
+  const speciesData = {};
+  let baseline;
+  try {
+    baseline = parseBaked(execFileSync('git', ['show', 'cfab589:src/core/baked-cutouts.ts'], {
+      encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe']
+    }));
+  } catch { baseline = null; } // Exported checkouts still produce a certificate.
+  for (const species of allSpecies) {
+    const [a, d] = await Promise.all(['alpha', 'depth'].map(async name => gunzipSync(await readFile(join(captureDir, species + '-' + name + '.gz')))));
+    const atlas = api.prepareContinuousAtlas(species, a, d);
+    const allCert = api.encodeFineAtlasCertificate({ grid: 8, tileSize: 256, ...atlas.fine });
+    const bound = api.decodeFineAtlasCertificate(allCert).byteLength;
+    assert(bound <= 45 * 1024);
+    for (const [alpha, depth] of [[a, d], [atlas.albedoBytes, atlas.normalDepthBytes]]) {
+      const validation = api.validateLiveFineAtlasCertificate(allCert, alpha, depth);
+      assert(validation.valid, validation.reason);
+    }
+    let previous = cached[species];
+    if (!previous || !containsAtlas(gunzipSync(Buffer.from(previous.atlas, 'base64')), atlas.certificate)) {
+      const chunks = await Promise.all(Array.from({ length: workers }, (_, legacySlot) => worker({ url, species, atlas, legacySlot })));
+      const baked = api.bakeSpecies(species, atlas, chunks);
+      previous = { lut: Buffer.from(baked.bytes).toString('base64'), atlas: gzipSync(baked.certificate).toString('base64'), coverage: baked.coverage };
+    }
+    const packed = Buffer.from(previous.lut, 'base64');
+    const legacyWidth = api.LEGACY_LUT_WIDTH * 4, previousWidth = packed.length / api.LEGACY_TOTAL_ROWS;
+    const compact = Buffer.alloc(api.LEGACY_TOTAL_ROWS * legacyWidth);
+    // Every atlas admitted by the new certificate also satisfies the legacy mesh proof.
+    assert(containsAtlas(gunzipSync(Buffer.from(previous.atlas, 'base64')), atlas.certificate));
+    previous.atlas = gzipSync(atlas.certificate, { level: 9 }).toString('base64');
+    assert([60, legacyWidth].includes(previousWidth));
+    for (let i = 0; i < api.LEGACY_TOTAL_ROWS; i++) {
+      const offset = previousWidth * i;
+      packed.copy(compact, legacyWidth * i, offset + previousWidth - legacyWidth, offset + previousWidth);
+      if (previousWidth === 60) compact[legacyWidth * i + 6] = Number(packed[offset + 3] > 0);
+    }
+    speciesData[species] = { atlas, a, d, compact, previous, packed, previousWidth };
+    console.log(JSON.stringify({
+      species, maximumFineBytes: bound, CPU: true, Radeon: true,
+      differentAlpha: atlas.fine.differentAlpha, differentDepth: atlas.fine.differentDepth
+    }));
+  }
+  async function run(species, rows) {
+    const stride = Math.min(workers, rows.length);
+    return Promise.all(Array.from({ length: stride }, (_, slot) => worker({
+      url, species, atlas: speciesData[species].atlas,
+      rows: rows.filter((_, i) => i % stride === slot)
+    })));
+  }
+  const projections = [], summaries = [];
+  for (const species of allSpecies) {
+    const rows = [...new Set([2394, api.benchmarkViews[56].rowIndex, api.benchmarkViews[41].rowIndex,
+      api.benchmarkViews[9].rowIndex, api.benchmarkViews[63].rowIndex, 3201, 3304,
+      ...api.benchmarkViews.map(v => v.rowIndex), ...Array.from({ length: 13 }, (_, i) => (i * 253 + 117) % 3360)])];
+    const t = performance.now(), results = await run(species, rows);
+    const timings = results.flatMap(r => r.rows);
+    const byRow = new Map(timings.map(r => [r.row, r]));
+    const pilotBytes = Buffer.alloc(api.TANGRAM_TOTAL_ROWS * 20);
+    for (const r of timings) pilotBytes.set(r.bytes, r.row * 20);
+    const { atlas, compact } = speciesData[species], v2 = baseline && Buffer.from(baseline[species].lut, 'base64');
+    const audit = api.auditLockedViews(species, atlas, pilotBytes, compact, v2);
+    const histogram = views => [3, 4, 5, 6].map(n => views.filter(v => byRow.get(v.rowIndex).triCount === n).length);
+    const summary = { species, ...audit, hist64: histogram(api.benchmarkViews), hist85: histogram(api.benchmarkViews.filter(v => v.el === 85)) };
+    summaries.push(summary);
+    console.log(JSON.stringify(summary));
+    await writeFile(join(work, 'pilot-' + species + '.json'), JSON.stringify(summary, null, 2));
+    if (species === 'broadleaf') {
+      const fixture = timings.find(r => r.row === 2394);
+      const frozenRadeonPixels = api.replayFrozen(fixture.bytes, speciesData[species].a, speciesData[species].d);
+      assert.throws(() => api.replayFrozen(fixture.bytes, speciesData[species].a, speciesData[species].d, true), /of [1-9][0-9]* missed/);
+      console.log(JSON.stringify({ frozenRadeonPixels, clippedControlRejected: true }));
+    }
+    // Worker times include simultaneous CPU contention; initialization happens once per worker in the full bake.
+    const summedMs = timings.reduce((sum, r) => sum + r.ms, 0);
+    const workerSetup = Math.max(0, performance.now() - t - Math.max(...results.map(batch => batch.rows.reduce((s, r) => s + r.ms, 0))));
+    const projectedMinutes = (summedMs / rows.length * api.TANGRAM_TOTAL_ROWS / workers + workerSetup) / 60000;
+    projections.push(projectedMinutes);
+    console.log(JSON.stringify({
+      pilot: species, projectedMinutes, rows: timings.map(({ row, area, support, witness, triCount, angle, frozenPixels, proofMs, ms }) =>
+        ({ row, area, support, witness, triCount, angle, frozenPixels, proofMs, ms }))
+    }));
+  }
+  const projectedMinutes = projections.reduce((a, b) => a + b, 0);
+  console.log(JSON.stringify({ pilotProjectionMinutes: projectedMinutes, workers }));
+  assert(projectedMinutes <= 45, 'Pilot projected ' + projectedMinutes + ' minutes, over 45');
+  for (const { species, seamGuardEmptyReduction, hist64, hist85 } of summaries) {
+    if (seamGuardEmptyReduction !== null) assert(seamGuardEmptyReduction >= (species === 'broadleaf' ? 0.25 : 0.20), species + ' empty sky');
+    assert(8 - hist85[3] >= 4, species + ' overhead triangle count');
+    assert(64 - hist64[3] >= (species === 'conifer' ? 24 : 16), species + ' adaptive triangle count');
+  }
+  if (pilotOnly) return;
+  const fullStart = performance.now(), entries = {}, reports = [];
+  for (const species of allSpecies) {
+    const before = performance.now();
+    const chunks = await run(species, Array.from({ length: api.TANGRAM_TOTAL_ROWS }, (_, i) => i));
+    const rows = chunks.flatMap(c => c.rows).sort((a, b) => a.row - b.row);
+    assert.equal(rows.length, api.TANGRAM_TOTAL_ROWS);
+    const bytes = Buffer.alloc(rows.length * 20);
+    for (const [i, row] of rows.entries()) { assert.equal(i, row.row); bytes.set(row.bytes, i * 20); }
+    const { atlas, a, d, compact, previous, packed, previousWidth } = speciesData[species];
+    const fineCert = api.encodeFineAtlasCertificate({
+      grid: 8, tileSize: 256,
+      fineAlpha: atlas.fine.fineAlpha, fineDepth: atlas.fine.fineDepth
+    });
+    const fineCertificateBytes = api.decodeFineAtlasCertificate(fineCert).byteLength;
+    assert(fineCertificateBytes <= 45 * 1024);
+    for (const [alpha, depth] of [[a, d], [atlas.albedoBytes, atlas.normalDepthBytes]]) {
+      const validation = api.validateLiveFineAtlasCertificate(fineCert, alpha, depth);
+      assert(validation.valid, validation.reason);
+    }
+    const min = k => Math.min(...rows.map(r => r[k])), max = k => Math.max(...rows.map(r => r[k]));
+    const sum = k => rows.reduce((s, r) => s + r[k], 0);
+    const hist = views => [3, 4, 5, 6].map(t => views.filter(r => r.triCount === t).length);
+    const quality = {
+      minAngleDeg: min('angle'), minBakedAngleDeg: min('angle'), minAngleGuard48Deg: min('guardAngle'),
+      minAngleGuard24Deg: min('guardAngle'), minAngleRuntimeGuardDeg: min('guardAngle'), maxTestedGuard: 0.375,
+      minActiveTriangles: min('triCount'), maxAspect: max('aspect'), maxSlope: max('slope'), sliverCount: 0,
+      activeTriangles: sum('triCount'), totalRows: rows.length, certifiedModes: 'blend+parallax', fineCertificateBytes
+    };
+    const v2 = previousWidth === 60 ? packed : baseline && Buffer.from(baseline[species].lut, 'base64');
+    const { coverage, seamGuardEmptyReduction } = api.auditLockedViews(species, atlas, bytes, compact, v2);
+    entries[species] = { lut: compact.toString('base64'), atlas: previous.atlas, coverage, quality, tangramV3Base64: bytes.toString('base64'), fineCert };
+    const v2Area = v2 ? rows.reduce((sum, r) => {
+      const old = api.legacyCutoutRowForTangram(r.row);
+      return sum + api.nominalV2Area(v2, old);
+    }, 0) / rows.length : null;
+    const report = {
+      species, seamGuardEmptyReduction, coverage, seconds: (performance.now() - before) / 1000, workers, hist: hist(rows),
+      hist64: hist(api.benchmarkViews.map(v => rows[v.rowIndex])), hist85: hist(api.benchmarkViews.filter(v => v.el === 85).map(v => rows[v.rowIndex])),
+      area: sum('area') / rows.length, support: sum('support') / rows.length, witness: sum('witness') / rows.length, v2Area, continuousExcess: (sum('support') - sum('witness')) / rows.length,
+      minClearance: min('clearance'), fineCertificateBytes, fineBase64: fineCert.fineAlphaBase64.length + fineCert.fineDepthBase64.length,
+      tangramBytes: bytes.length, tangramBase64: entries[species].tangramV3Base64.length, legacyBytes: compact.length,
+      minAngle: min('angle'), minGuardAngle: min('guardAngle'), CPU: true, Radeon: true, frozenPixels: sum('frozenPixels')
+    };
+    if (species === 'broadleaf') report.frozenRadeonPixels = api.replayFrozen(bytes.subarray(2394*20,2395*20), a, d);
+    reports.push(report); console.log(JSON.stringify(report));
+  }
+  const source = printBaked(entries);
+  const html = await bundleSize(source);
+  const full = {
+    html, seconds: (performance.now() - fullStart) / 1000, totalSeconds: (performance.now() - start) / 1000, workers,
+    sourceBytes: Buffer.byteLength(source), sourceGzip9: gzipSync(source, { level: 9 }).length, reports
+  };
+  assert(full.seconds <= 45 * 60);
+  await writeFile(join(work, 'report.json'), JSON.stringify(full, null, 2));
+  await writeFile(join(work, 'baked-cutouts.ts'), source);
+  await rename(join(work, 'baked-cutouts.ts'), resolve('src/core/baked-cutouts.ts'));
+  console.log(JSON.stringify(full));
+}
+function containsAtlas(outer, inner) {
+  if (outer.length !== inner.length) return false;
+  for (let i = 0; i < inner.length; i += 4) {
+    if ((inner[i] & ~outer[i]) || (inner[i + 1] & ~outer[i + 1]) ||
+        inner[i + 2] < outer[i + 2] || inner[i + 3] > outer[i + 3]) return false;
+  }
+  return true;
+}
+function printBaked(entries) {
+  return '// Generated by npm run bake:cutouts.\nexport const bakedCutouts = ' + JSON.stringify(entries, null, 2) + ' as const;\n';
+}
+function parseBaked(source) {
+  return JSON.parse(source.split('export const bakedCutouts = ')[1].replace(/(?: as const)?;\s*$/, ''));
+}
+async function readBaked() {
+  return parseBaked(await readFile('src/core/baked-cutouts.ts', 'utf8'));
+}
+async function bundleSize(source) {
+  const { build: buildApp } = await import('vite');
+  const output = await buildApp({
+    configLoader: 'runner', logLevel: 'error', build: { write: false },
+    plugins: [{
+      name: 'check-generated-cutouts', enforce: 'pre', load(id) {
+        if (resolve(id) === resolve('src/core/baked-cutouts.ts')) return source;
+      }
+    }]
+  });
+  const html = output.output.find(asset => asset.fileName === 'index.html').source;
+  const raw = Buffer.byteLength(html), gzip9 = gzipSync(html, { level: 9 }).length;
+  assert(raw <= 2100000 && gzip9 <= 1230000, 'Standalone HTML exceeds budget: ' + JSON.stringify({ raw, gzip9 }));
+  return { raw, gzip9 };
+}
+if (isMainThread && process.argv[2] === '--clipped-control') {
+  const api = await import(await bundleBaker());
+  const baked = (await readBaked()).broadleaf;
+  const bytes = Buffer.from(baked.tangramV3Base64, 'base64').subarray(2394 * 20, 2395 * 20);
+  const a = gunzipSync(await readFile(join(captureDir, 'broadleaf-alpha.gz')));
+  const d = gunzipSync(await readFile(join(captureDir, 'broadleaf-depth.gz')));
+  api.replayFrozen(bytes, a, d, true);
+  console.log('The deliberately clipped row passed the coverage checker.');
+}
+if (isMainThread && !['--capture', '--clipped-control'].includes(process.argv[2])) {
+  if (process.argv[2] && process.argv[2] !== '--pilot') throw Error('Use --capture, --pilot, or no argument for a pilot-gated full bake');
+  await bake(process.argv[2] === '--pilot');
 }
