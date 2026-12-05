@@ -1,262 +1,339 @@
 import * as THREE from 'three';
 import { buildTreeAsset } from '../src/core/cutouts';
-import { selectCutoutRow, selectViewTriangle, uprightCardBasis } from '../src/core/octahedral';
-import type { SpeciesId, TreeAsset } from '../src/core/types';
-import { createForestLayout, forestPresetPosition, packForest } from '../src/engine/scene';
+import { selectTangramRow, octUVToDir } from '../src/core/octahedral';
+import { MAX_CERTIFIED_CARD_GUARD, type SpeciesId, type TreeAsset } from '../src/core/types';
 import {
-  createCard2Geometry, createFar1Geometry, createImpostorMaterial, createImpostorUniforms,
-  createStar16Geometry, createStrips16Geometry, createTangram6Geometry,
+  createCard2Geometry, createImpostorMaterial, createImpostorUniforms, createImpostorWireframe, createTangram6Geometry,
+  createFar1Geometry, createStar16Geometry, createStrips16Geometry, msaaGuardRadius, perspectiveReferenceCardGuard,
+  WIREFRAME_COLORS, WIREFRAME_HALO_COLORS, type ImpostorMethod,
 } from '../src/engine/shaders';
+import { direction, frozenPose, modes } from './cutout-holdout';
+import { createVertexProbe, disposeAsset, overLimitGuard, rendererIdentity, signedTriangleArea } from './horizon-check-page';
 
-const methods = {
-  tangram: createTangram6Geometry, far1: createFar1Geometry,
-  star: createStar16Geometry, strips: createStrips16Geometry,
+const speciesNames = ['broadleaf', 'conifer', 'windswept'] satisfies SpeciesId[];
+const v3 = { buildTreeAsset, createCard2Geometry, createImpostorMaterial, createImpostorUniforms, createImpostorWireframe, createTangram6Geometry };
+const legacy = () => (window as Window & { tangramV2?: typeof v3 }).tangramV2;
+type Pose = { id: string; dir: [number, number, number]; distance: number; width: number; height: number; elevation?: number };
+type Options = { blend?: boolean; parallax?: boolean; guard?: number; instanced?: boolean; phase?: [number, number] };
+type Region = { name: string; left: number; bottom: number; right: number; top: number };
+const size = 640;
+
+function pose(id: string, dir: THREE.Vector3, distance: number, width = size, height = size): Pose {
+  return { id, dir: dir.toArray(), distance, width, height };
+}
+
+// The original attachments are crops without camera metadata. Freeze a representative
+// close view with the horizon behind the crown and measure the same rectangles in both builds.
+const markedPose = { ...pose('marked-close-broadleaf', direction(35, 8), 3.65), match: 'representative',
+  regions: [
+    { name: 'trunk', left: 0.34, bottom: 0.09, right: 0.67, top: 0.34 },
+    { name: 'lower-crown', left: 0.53, bottom: 0.34, right: 0.89, top: 0.55 },
+  ] satisfies Region[],
 };
-type Method = keyof typeof methods;
-type Tree = { matrix: THREE.Matrix4; instance: number; cutoutRow: number; box: THREE.Box2 };
+const lockedPoses = [5, 12, 22, 34, 48, 62, 74, 85].flatMap((elevation, i) =>
+  Array.from({ length: 8 }, (_, j): Pose => ({
+    ...pose(`locked-${i * 8 + j}`, direction(j * 45 + 13.7 + 7.3 * i, elevation), [2.78, 4.25, 7.35, 13][(j + i) % 4]),
+    elevation,
+  })));
 
-// Tile exclusion is conservative: no other tree in a batch can erase a reference sample.
-function batches(trees: Tree[], width: number, height: number) {
-  const tileSize = 12;
-  const cols = Math.ceil(width / tileSize);
-  const groups: { trees: Tree[]; used: Uint8Array }[] = [];
-  for (const tree of trees) {
-    const cells: number[] = [];
-    for (let y = Math.floor(tree.box.min.y / tileSize); y <= Math.floor(tree.box.max.y / tileSize); y++) {
-      for (let x = Math.floor(tree.box.min.x / tileSize); x <= Math.floor(tree.box.max.x / tileSize); x++) {
-        cells.push(y * cols + x);
-      }
-    }
-    let group = groups.find(item => cells.every(cell => !item.used[cell]));
-    if (!group) {
-      group = { trees: [], used: new Uint8Array(cols * Math.ceil(height / tileSize)) };
-      groups.push(group);
-    }
-    group.trees.push(tree);
-    for (const cell of cells) group.used[cell] = 1;
+function useRadeon(renderer: THREE.WebGLRenderer) {
+  const identity = rendererIdentity(renderer);
+  if (identity.samples !== 4 || !/ANGLE.*Radeon.*Direct3D11.*vs_(?:4_1|5_0)\b/i.test(identity.rendererLabel)) {
+    throw Error(`Expected Radeon ANGLE D3D11 standard 4× MSAA: ${JSON.stringify(identity)}`);
   }
-  return groups.map(group => group.trees);
+  return identity;
 }
 
-function visibleTrees(asset: TreeAsset, packed: Float32Array, camera: THREE.PerspectiveCamera, width: number, height: number) {
-  const trees: Tree[] = [];
-  const center = new THREE.Vector3(), localEye = new THREE.Vector3();
-  const direction = new THREE.Vector3(), p = new THREE.Vector3();
-  const inverse = new THREE.Matrix4();
-  const screen = new THREE.Vector2();
-  const limits = new THREE.Box2(new THREE.Vector2(), new THREE.Vector2(width - 1, height - 1));
-  for (let i = 0; i < packed.length; i += 17) {
-    const matrix = new THREE.Matrix4().fromArray(packed, i);
-    center.setFromMatrixPosition(matrix);
-    const extent = packed[i + 5] * asset.cardHalfExtent;
-    direction.subVectors(camera.position, center).setY(Math.max(camera.position.y - center.y, 0)).normalize();
-    if (!direction.lengthSq()) direction.set(0, 0, 1);
-    const { right, up } = uprightCardBasis(direction);
-    const box = new THREE.Box2();
-    let behind = 0, beyondFar = 0;
-    for (const x of [-extent, extent]) for (const y of [-extent, extent]) {
-      p.copy(center).addScaledVector(right, x).addScaledVector(up, y).applyMatrix4(camera.matrixWorldInverse);
-      if (p.z >= -camera.near) behind++;
-      if (p.z < -camera.far) beyondFar++;
-      p.applyMatrix4(camera.projectionMatrix);
-      box.expandByPoint(screen.set((p.x + 1) * width / 2, (p.y + 1) * height / 2));
-    }
-    if (behind === 4 || beyondFar === 4) continue;
-    if (behind) box.copy(limits);
-    box.min.addScalar(-2).floor();
-    box.max.addScalar(2).ceil();
-    box.intersect(limits);
-    if (box.isEmpty()) continue;
-    localEye.copy(camera.position).applyMatrix4(inverse.copy(matrix).invert());
-    const cutoutRow = selectCutoutRow(selectViewTriangle(localEye), localEye, localEye.length() / asset.radius);
-    trees.push({ matrix, instance: i / 17, cutoutRow, box });
-  }
-  return trees;
-}
-
-function instrumentLookup(material: THREE.ShaderMaterial, declarations: string, probe: string) {
-  const endOfLookup = 'if (certified && pole) viewBasis(viewDir, right, up);';
-  if (!material.vertexShader.includes(endOfLookup)) throw Error('Cannot instrument the production cutout lookup');
-  material.vertexShader = `${declarations}\n` + material.vertexShader.replace(endOfLookup, `${probe}\n${endOfLookup}`);
-}
-
-function readGpuRows(renderer: THREE.WebGLRenderer, asset: TreeAsset, camera: THREE.PerspectiveCamera, trees: Tree[]) {
-  const width = Math.min(trees.length, 256), height = Math.ceil(trees.length / width);
-  const target = new THREE.WebGLRenderTarget(width, height, { type: THREE.FloatType, depthBuffer: false });
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(9), 3));
-  geometry.setAttribute('aPatchCorner', new THREE.Float32BufferAttribute([0, 0, 0, 1, 0, 2], 2));
-  const material = createImpostorMaterial('tangram', createImpostorUniforms(asset, camera.position, false));
-  instrumentLookup(material, 'flat out vec2 harnessRow;', 'harnessRow = vec2(float(row + 1), float(int(!fallback && certified)));');
-  const project = 'gl_Position = projectionMatrix * viewPosition;';
-  if (!material.vertexShader.includes(project)) throw Error('Cannot instrument the production cutout projection');
-  // Give each instance its own pixel even if the fetched geometry falls back or never covers a visible sample.
-  material.vertexShader = material.vertexShader.replace(project, `
-    vec2 pixel = vec2(float(gl_InstanceID % ${width}), float(gl_InstanceID / ${width})) + 0.5;
-    vec2 corner = gl_VertexID == 0 ? vec2(-0.49, -0.49) : gl_VertexID == 1 ? vec2(0.49, -0.49) : vec2(0.0, 0.49);
-    gl_Position = vec4((pixel + corner) * vec2(${2 / width}, ${2 / height}) - 1.0, 0.0, 1.0);`);
-  material.fragmentShader = 'flat in vec2 harnessRow; out vec4 result; void main() { result = vec4(harnessRow, 0.0, 1.0); }';
-  const mesh = new THREE.InstancedMesh(geometry, material, trees.length);
-  trees.forEach(({ matrix }, i) => mesh.setMatrixAt(i, matrix));
-  mesh.frustumCulled = false;
-  const scene = new THREE.Scene();
-  scene.add(mesh);
-  const pixels = new Float32Array(width * height * 4);
-  try {
-    renderer.setRenderTarget(target);
-    renderer.render(scene, camera);
-    renderer.readRenderTargetPixels(target, 0, 0, width, height, pixels);
-    return trees.map((tree, i) => ({
-      instance: tree.instance, cutoutRow: tree.cutoutRow, gpuRow: pixels[i * 4] - 1,
-      gpuCertified: pixels[i * 4 + 1] === 1,
-    }));
-  } finally {
-    renderer.setRenderTarget(null);
-    target.dispose();
-    geometry.dispose();
-    material.dispose();
-    mesh.dispose();
-  }
-}
-
-function replayView(renderer: THREE.WebGLRenderer, asset: TreeAsset, packed: Float32Array, width: number, height: number) {
-  const camera = new THREE.PerspectiveCamera(40, width / height, 0.5, 1250);
-  forestPresetPosition(camera.position, 8);
-  camera.lookAt(0, 0, 0);
+function view(asset: TreeAsset, pose: Pose, instanced = false, phase?: [number, number]) {
+  const instance = instanced ? new THREE.Matrix4().makeRotationY(0.23).scale(new THREE.Vector3(1.17, 1.17, 1.17)) : undefined;
+  instance?.setPosition(0.25, -0.5, 0.75);
+  const position = new THREE.Vector3(...pose.dir).multiplyScalar(pose.distance * asset.radius);
+  if (instance) position.applyMatrix4(instance);
+  const center = instance ? new THREE.Vector3().setFromMatrixPosition(instance) : new THREE.Vector3();
+  const camera = new THREE.PerspectiveCamera(36, pose.width / pose.height, 0.02, 2000);
+  if (phase) camera.setViewOffset(pose.width, pose.height, ...phase, pose.width, pose.height);
+  camera.position.copy(position);
+  camera.lookAt(center);
   camera.updateMatrixWorld();
-  const trees = visibleTrees(asset, packed, camera, width, height);
-  if (!trees.length) throw Error(`No visible trees at ${width}×${height}`);
-  const gpuRows = readGpuRows(renderer, asset, camera, trees);
-  const fallback = gpuRows.filter(({ cutoutRow, gpuRow, gpuCertified }) =>
-    !asset.cutoutRows[cutoutRow]?.valid || !asset.cutoutRows[gpuRow]?.valid || !gpuCertified);
-  const groups = batches(trees, width, height);
-  const target = new THREE.WebGLRenderTarget(width, height, { samples: 4, depthBuffer: false });
+  return { camera, instance };
+}
+
+function redSamples(pixels: Uint8Array, width: number, height: number, region?: Region) {
+  const left = Math.floor((region?.left ?? 0) * width), right = Math.floor((region?.right ?? 1) * width);
+  const bottom = Math.floor((region?.bottom ?? 0) * height), top = Math.floor((region?.top ?? 1) * height);
+  let count = 0;
+  for (let y = bottom; y < top; y++) for (let x = left; x < right; x++) {
+    count += Math.round(pixels[(y * width + x) * 4] * 4 / 255);
+  }
+  return count;
+}
+
+function referenceHash(pixels: Uint8Array) {
+  // Retain every resolved reference pixel in the digest, including all alpha-to-coverage levels.
+  return crypto.subtle.digest('SHA-256', new Uint8Array(pixels)).then(hash =>
+    Array.from(new Uint8Array(hash), value => value.toString(16).padStart(2, '0')).join(''));
+}
+
+function measureView(renderer: THREE.WebGLRenderer, asset: TreeAsset, pose: Pose, options: Options = {}, regions?: Region[],
+  control = false, injectClip = false) {
+  const base = legacy();
+  const api = base ?? v3;
+  const { width, height } = pose;
+  const { camera, instance } = view(asset, pose, options.instanced, options.phase);
   const scene = new THREE.Scene();
-  const uniforms = createImpostorUniforms(asset, camera.position, true);
-  const capacity = Math.max(...groups.map(group => group.length));
-  function makeMesh(method: Method | 'card', black: boolean) {
-    const geometry = (method === 'card' ? createCard2Geometry : methods[method])(asset.cardHalfExtent);
-    const material = createImpostorMaterial(method, uniforms);
+  const target = new THREE.WebGLRenderTarget(width, height, { samples: 4, depthBuffer: false });
+  const pixels = new Uint8Array(width * height * 4);
+  const uniforms = api.createImpostorUniforms(asset, camera.position, true);
+  uniforms.uBlend.value = options.blend ?? true;
+  uniforms.uParallax.value = options.parallax ?? true;
+  const meshes: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>[] = [];
+
+  function mesh(method: ImpostorMethod, style: 'black' | 'red' | 'union', clip = false) {
+    const source = method === 'card' ? api.createCard2Geometry
+      : method === 'tangram' ? api.createTangram6Geometry
+        : { far1: createFar1Geometry, star: createStar16Geometry, strips: createStrips16Geometry }[method];
+    const geometry = source(asset.cardHalfExtent);
+    if (instance && options.guard !== undefined) {
+      geometry.setAttribute('aCardGuard', new THREE.InstancedBufferAttribute(new Float32Array([options.guard]), 1));
+    }
+    const guard = options.guard === undefined ? undefined : { value: options.guard };
+    const material = api.createImpostorMaterial(method, uniforms, undefined, guard);
     material.depthTest = material.depthWrite = false;
     material.blending = THREE.NoBlending;
-    // Keep the production alpha-to-coverage mask and modify only RGB.
-    material.fragmentShader = material.fragmentShader.replace(/}\s*$/, `outColor.rgb = vec3(${black ? '0.0' : '1.0, 0.0, 0.0'});\n}`);
-    if (method !== 'card') {
-      instrumentLookup(material, 'flat out int harnessCertified;', 'harnessCertified = !fallback && certified ? 1 : 0;');
-      material.fragmentShader = 'flat in int harnessCertified;\n' + material.fragmentShader.replace('void main() {',
-        'void main() {\n  if (harnessCertified == 0) discard;');
+    material.fragmentShader = style === 'union'
+      ? 'out vec4 outColor; void main() { outColor = vec4(1.0, 0.0, 0.0, 1.0); }'
+      : material.fragmentShader.replace(/}\s*$/, `outColor.rgb = vec3(${style === 'red' ? '1.0' : '0.0'}, 0.0, 0.0);\n}`);
+    if (clip) {
+      const project = 'gl_Position = projectionMatrix * viewPosition;';
+      if (!material.vertexShader.includes(project)) throw Error('Cannot inject clipping control');
+      material.vertexShader = material.vertexShader.replace(project, `${project} gl_Position.x += gl_Position.w * 1.25;`);
     }
-    const mesh = new THREE.InstancedMesh(geometry, material, capacity);
-    mesh.frustumCulled = false;
-    mesh.renderOrder = black ? 1 : 0;
-    return mesh;
+    const object = instance ? new THREE.InstancedMesh(geometry, material, 1) : new THREE.Mesh(geometry, material);
+    if (object instanceof THREE.InstancedMesh) object.setMatrixAt(0, instance!);
+    object.frustumCulled = false;
+    object.renderOrder = style === 'black' ? 1 : 0;
+    meshes.push(object);
+    return object;
   }
-  const reference = makeMesh('card', false);
-  const control = makeMesh('card', true);
-  const names = Object.keys(methods) as Method[];
-  const candidates = names.map(method => [method, makeMesh(method, true)] as const);
-  const tallies = Object.fromEntries(names.map(method => [method, { missingSamples: 0, missingIdentityPixels: 0 }]));
-  const examples: object[] = [];
-  const pixels = new Uint8Array(width * height * 4);
-  let referenceSamples = 0;
-  function setGroup(mesh: THREE.InstancedMesh, group: Tree[]) {
-    group.forEach((tree, i) => mesh.setMatrixAt(i, tree.matrix));
-    mesh.count = group.length;
-    mesh.instanceMatrix.needsUpdate = true;
-  }
-  function draw(candidate?: THREE.InstancedMesh) {
-    if (candidate) scene.add(candidate);
-    // A single render orders red then black before Three.js resolves the multisample buffer.
+
+  function draw(...objects: typeof meshes) {
+    scene.clear();
+    scene.add(...objects);
     renderer.setRenderTarget(target);
+    if (renderer.getContext().getParameter(renderer.getContext().SAMPLES) !== 4) throw Error('Offscreen target did not allocate four real samples');
     renderer.render(scene, camera);
     renderer.readRenderTargetPixels(target, 0, 0, width, height, pixels);
-    if (candidate) scene.remove(candidate);
+    return redSamples(pixels, width, height);
   }
+
   try {
-    scene.add(reference);
-    renderer.setRenderTarget(target);
-    const gl = renderer.getContext();
-    if (gl.getParameter(gl.SAMPLES) !== 4) throw Error('Replay framebuffer did not allocate four MSAA samples');
-    let testedControl = false;
-    for (const [batch, group] of groups.entries()) {
-      setGroup(reference, group);
-      draw();
-      let batchSamples = 0;
-      for (const { box } of group) {
-        for (let y = box.min.y; y <= box.max.y; y++) for (let x = box.min.x; x <= box.max.x; x++) {
-          batchSamples += Math.round(pixels[(y * width + x) * 4] * 4 / 255);
-        }
-      }
-      referenceSamples += batchSamples;
-      if (!testedControl && batchSamples > 0) {
-        setGroup(control, group);
-        draw(control);
-        if (pixels.some((value, i) => i % 4 === 0 && value !== 0)) throw Error('Red card samples survived the identical black card control');
-        testedControl = true;
-      }
-      for (const [method, candidate] of candidates) {
-        setGroup(candidate, group);
-        draw(candidate);
-        for (const { instance, cutoutRow, box } of group) {
-          for (let y = box.min.y; y <= box.max.y; y++) for (let x = box.min.x; x <= box.max.x; x++) {
-            const red = pixels[(y * width + x) * 4];
-            if (!red) continue;
-            const missing = Math.round(red * 4 / 255);
-            tallies[method].missingIdentityPixels++;
-            tallies[method].missingSamples += missing;
-            if (examples.length < 20) examples.push({ instance, cutoutRow, batch, method, x, y, red, missing });
-          }
-        }
-      }
+    const red = mesh('card', 'red');
+    const samples = draw(red);
+    const hash = regions ? referenceHash(pixels) : undefined;
+    const candidate = mesh('tangram', 'black', injectClip);
+    const missingSamples = draw(red, candidate);
+    const probe = createVertexProbe(renderer, candidate.geometry, candidate.material, instance, Boolean(base));
+    let vertices;
+    try {
+      vertices = probe.read(camera);
+    } finally {
+      probe.dispose();
     }
+    const activeTriangles = vertices[0][3];
+    let summedPrimitiveAreaUv = 0, nonDegenerateTriangles = 0;
+    for (let i = 0; i < vertices.length; i += 3) {
+      const [[a, b], [c, d], [e, f]] = vertices.slice(i, i + 3);
+      const area = Math.abs(signedTriangleArea([[a, b], [c, d], [e, f]]));
+      if (area > 1e-10) nonDegenerateTriangles++;
+      summedPrimitiveAreaUv += area;
+    }
+    if (!base && (vertices.some(([, , row, active]) => row !== vertices[0][2] || active !== activeTriangles)
+      || activeTriangles !== nonDegenerateTriangles)) throw Error('Active count disagrees with submitted geometry');
+    const fallbackActive = base ? vertices.some(value => value[3] !== 1) : activeTriangles === 2;
+    const measurements = {
+      id: pose.id, elevation: pose.elevation, samples, missingSamples, fallbackActive,
+      row: base ? null : vertices[0][2], activeTriangles: nonDegenerateTriangles, summedPrimitiveAreaUv,
+    };
+    if (regions) {
+      const coverage = mesh('tangram', 'union');
+      const blackCard = mesh('card', 'black');
+      const unionSamples = draw(coverage);
+      const emptySamples = draw(coverage, blackCard);
+      return { ...measurements, unionSamples, emptySamples, hash,
+        regions: regions.map(region => ({ name: region.name, emptySamples: redSamples(pixels, width, height, region) })) };
+    }
+    if (control) {
+      const identicalCardSamples = draw(red, mesh('card', 'black'));
+      const clippedSamples = draw(red, mesh('card', 'black', true));
+      if (identicalCardSamples || !clippedSamples) throw Error('MSAA sample-identity controls did not discriminate clipping');
+      const legacyMissing = Object.fromEntries((['far1', 'star', 'strips'] as const).map(method => [method, draw(red, mesh(method, 'black'))]));
+      return { ...measurements, identicalCardSamples, clippedSamples, legacyMissing };
+    }
+    return measurements;
   } finally {
     renderer.setRenderTarget(null);
     target.dispose();
-    for (const mesh of [reference, control, ...candidates.map(([, mesh]) => mesh)]) {
-      mesh.geometry.dispose();
-      mesh.material.dispose();
-      mesh.dispose();
+    for (const object of meshes) {
+      object.geometry.dispose();
+      object.material.dispose();
+      if (object instanceof THREE.InstancedMesh) object.dispose();
     }
   }
-  return {
-    species: asset.species, width, height, batches: groups.length, referenceSamples,
-    certifiedTrees: trees.length - fallback.length, fallbackTrees: fallback.length,
-    gpuRowDifferences: gpuRows.filter(({ cutoutRow, gpuRow }) => cutoutRow !== gpuRow).length,
-    fallbackExamples: fallback.slice(0, 20),
-    tallies, examples,
-  };
 }
 
-async function gpuCheck() {
-  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-  const gl = renderer.getContext();
-  const debug = gl.getExtension('WEBGL_debug_renderer_info');
-  const rendererLabel = gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER);
-  const samples = gl.getParameter(gl.SAMPLES);
+function certifiedPoses(species: SpeciesId) {
+  const poses = [-11.75, -1e-4, 0, 8, 45, 85, 90].flatMap(elevation => [13.7, 95, 217, 313].flatMap(azimuth =>
+    [2.3501, 5.9999, 6, 8].map(distance => pose(`certified-${elevation}-${azimuth}-${distance}`, direction(azimuth, elevation), distance, 384, 384))));
+  for (const [u, v] of [[17 / 28, 12 / 28], [0.50001, 0.49999], [0, 0.50001], [1, 0.75]]) {
+    poses.push(pose(`texel-seam-${u}-${v}`, octUVToDir(u, v), 4, 384, 384));
+  }
+  if (species === 'broadleaf') poses.push(pose('frozen-row-2394', new THREE.Vector3(...frozenPose.dir), 1 / frozenPose.invDist));
+  return poses;
+}
+
+function fallbackCases() {
+  const normal = pose('normal', direction(35, 18), 4, 384, 384);
+  return [
+    { pose: { ...normal, id: '979x135', width: 979, height: 135, distance: 370 }, options: {}, expected: false },
+    { pose: { ...normal, id: '979x110', width: 979, height: 110, distance: 370 }, options: {}, expected: true },
+    { pose: { ...normal, id: 'guard-exact' }, options: { guard: MAX_CERTIFIED_CARD_GUARD }, expected: false },
+    { pose: { ...normal, id: 'guard-over' }, options: { guard: overLimitGuard }, expected: true },
+    ...modes.filter(mode => !mode.blend || !mode.parallax).map(mode => ({
+      pose: { ...normal, id: `blend-${mode.blend}-parallax-${mode.parallax}` }, options: mode, expected: true,
+    })),
+  ];
+}
+
+async function gpuCheck(injectClip = false) {
+  if (legacy()) throw Error('Certified and fallback audits require v3');
+  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance', alpha: true });
+  const identity = useRadeon(renderer);
+  renderer.setClearColor(0, 0);
+  const certified = [], fallback = [], controls = [];
   try {
-    if (samples !== 4 || !/Radeon.*Direct3D11/i.test(rendererLabel)) throw Error(JSON.stringify({ samples, rendererLabel }));
-    renderer.setClearColor(0, 0);
-    const layout = createForestLayout();
-    const results = [];
-    for (const species of ['windswept', 'broadleaf', 'conifer'] satisfies SpeciesId[]) {
+    for (const species of speciesNames) {
+      if (injectClip && species !== 'broadleaf') continue;
       const asset = await buildTreeAsset(renderer, species);
       try {
-        const { packed } = packForest(layout, asset);
-        results.push(replayView(renderer, asset, packed, 900, 540));
-        if (species === 'windswept') results.push(replayView(renderer, asset, packed, 979, 900));
+        if (!asset.tangramAssetValid) throw Error(`${species} live Tangram certificate was rejected`);
+        for (const item of certifiedPoses(species)) {
+          if (injectClip && item.id !== 'frozen-row-2394') continue;
+          for (const instanced of injectClip ? [false] : [false, true]) {
+            const result = measureView(renderer, asset, item, { instanced }, undefined, false, injectClip);
+            const expected = selectTangramRow(item.dir, item.distance).rowIndex;
+            if (result.fallbackActive || !result.samples || item.id === 'frozen-row-2394' && result.row !== frozenPose.row) {
+              throw Error(`Certified sweep selected invalid geometry: ${JSON.stringify({ species, expected, instanced, ...result })}`);
+            }
+            certified.push({ species, instanced, expected, ...result });
+          }
+        }
+        if (injectClip) continue;
+        for (const { pose, options, expected } of fallbackCases()) for (const instanced of [false, true]) {
+          // At the two short viewports the tree is about one pixel high. Replay
+          // several subpixel alignments so the fallback check cannot pass vacuously.
+          const phases: [number, number][] = pose.width === 979
+            ? [[0, 0], [0.25, 0.25], [-0.25, 0.25], [0.25, -0.25], [-0.25, -0.25]] : [[0, 0]];
+          const replays = phases.map(phase => measureView(renderer, asset, pose, { ...options, instanced, phase }));
+          const samples = replays.reduce((sum, replay) => sum + replay.samples, 0);
+          const missingSamples = replays.reduce((sum, replay) => sum + replay.missingSamples, 0);
+          if (!samples || replays.some(replay => replay.fallbackActive !== expected)) {
+            throw Error(`Fallback replay did not exercise the expected geometry: ${JSON.stringify({ species, expected, instanced, replays })}`);
+          }
+          fallback.push({ species, expected, instanced, ...replays[0], samples, missingSamples, phases });
+        }
+        controls.push({ species, ...measureView(renderer, asset, pose('controls', direction(35, 18), 4), {}, undefined, true) });
       } finally {
-        for (const texture of [asset.albedoAtlas, asset.normalDepthAtlas, asset.cutoutLut]) texture.dispose();
-        asset.meshGroup.traverse(object => {
-          if (!(object instanceof THREE.Mesh)) return;
-          object.geometry.dispose();
-          for (const material of [object.material].flat()) material.dispose();
-        });
+        disposeAsset(asset);
       }
     }
-    return { rendererLabel, samples, layoutTrees: layout.length / 4, results };
+    return { ...identity, certified, fallback, controls };
   } finally {
     renderer.dispose();
   }
 }
 
-Object.assign(window, { gpuCheck });
+async function lockedViewCheck() {
+  const base = legacy(), api = base ?? v3;
+  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance', alpha: true });
+  const identity = useRadeon(renderer);
+  renderer.setClearColor(0, 0);
+  const results = [];
+  try {
+    for (const species of speciesNames) {
+      const asset = await api.buildTreeAsset(renderer, species);
+      try {
+        const measures = async (item: Pose, regions: Region[]) => {
+          const measured = measureView(renderer, asset, item, {}, regions);
+          if (!('hash' in measured) || !measured.hash) throw Error('Missing reference identity digest');
+          return { ...measured, hash: await measured.hash };
+        };
+        const views = [];
+        for (const item of lockedPoses) views.push(await measures(item, []));
+        const marked = species === 'broadleaf' ? await measures(markedPose, markedPose.regions) : null;
+        results.push({ species, views, marked });
+      } finally {
+        disposeAsset(asset);
+      }
+    }
+    return { ...identity, revision: base ? 'v2-cfab589' : 'v3', markedPose, results };
+  } finally {
+    renderer.dispose();
+  }
+}
+
+async function captureWireframe(name: SpeciesId, elevation: number | 'marked', theme: 'dark' | 'light', blend: boolean) {
+  const api = legacy() ?? v3;
+  const item = elevation === 'marked' ? markedPose : pose(`wireframe-${elevation}`, direction(35, elevation), 3.65);
+  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: true });
+  try {
+    useRadeon(renderer);
+    renderer.setSize(item.width, item.height, false);
+    renderer.setClearColor(theme === 'dark' ? 0x141925 : 0xf2f5f8);
+    const asset = await api.buildTreeAsset(renderer, name);
+    try {
+      const { camera } = view(asset, item);
+      const uniforms = api.createImpostorUniforms(asset, camera.position, true);
+      uniforms.uBlend.value = blend;
+      const geometry = api.createTangram6Geometry(asset.cardHalfExtent);
+      const projection = camera.projectionMatrix.elements;
+      const distance = camera.position.length();
+      const sampleGuard = msaaGuardRadius(4, true) / Math.min(item.width * projection[0], item.height * projection[5]);
+      // The camera is perpendicular to the reference card in these captures.
+      const guard = api === v3
+        ? perspectiveReferenceCardGuard(sampleGuard, asset.cardHalfExtent, distance,
+          ...camera.position.toArray(), camera.matrixWorldInverse.elements)
+        : Math.fround(Math.fround(sampleGuard) * distance / asset.cardHalfExtent * (1 + (asset.cardHalfExtent / distance) ** 2));
+      const cardGuard = { value: guard };
+      const material = api.createImpostorMaterial('tangram', uniforms, 4, cardGuard);
+      const main = new THREE.Mesh(geometry, material);
+      const wire = api.createImpostorWireframe('tangram', geometry, uniforms, cardGuard);
+      wire.material.uniforms.uWireColor.value.setHex(WIREFRAME_COLORS[theme].tangram);
+      wire.material.uniforms.uWireHaloColor?.value.setHex(WIREFRAME_HALO_COLORS[theme]);
+      const scene = new THREE.Scene();
+      scene.add(main, wire);
+      try {
+        renderer.render(scene, camera);
+        const png = renderer.domElement.toDataURL('image/png').split(',')[1];
+        const probe = createVertexProbe(renderer, geometry, material, undefined, api !== v3);
+        try {
+          const vertices = probe.read(camera);
+          return { png, pose: item, guard, activeTriangles: api === v3 ? vertices[0][3] : null };
+        } finally {
+          probe.dispose();
+        }
+      } finally {
+        geometry.dispose();
+        material.dispose();
+        wire.geometry.dispose();
+        wire.material.dispose();
+      }
+    } finally {
+      disposeAsset(asset);
+    }
+  } finally {
+    renderer.dispose();
+    renderer.forceContextLoss();
+  }
+}
+
+Object.assign(window, { gpuCheck, lockedViewCheck, captureWireframe });

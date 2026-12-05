@@ -100,24 +100,6 @@ function delta(baseline, candidate) {
   return { ms: candidate - baseline, pct: 100 * (candidate - baseline) / baseline };
 }
 
-function summarize(runs, elevationDeg, method) {
-  const rows = runs.map(run => condition(run, elevationDeg, method));
-  const pairs = [[rows[0], rows[1]], [rows[3], rows[2]]].map(([baseline, candidate], index) => ({
-    order: order.slice(index * 2, index * 2 + 2), baseline, candidate,
-    medianDelta: delta(baseline.medianMs, candidate.medianMs), p95Delta: delta(baseline.p95Ms, candidate.p95Ms),
-  }));
-  function aggregate(field) {
-    return Object.fromEntries(['medianMs', 'p95Ms', 'activeTriangles', 'meanShadedPct'].map(key => [key, median(pairs.map(pair => pair[field][key]))]));
-  }
-  // The app exposes per-run percentiles, so summarize those and retain both within-pair differences.
-  const pairedDelta = field => ({ ms: median(pairs.map(pair => pair[field].ms)), pct: median(pairs.map(pair => pair[field].pct)) });
-  return {
-    species: runs[0].species, elevationDeg, method,
-    baseline: aggregate('baseline'), candidate: aggregate('candidate'),
-    medianDelta: pairedDelta('medianDelta'), p95Delta: pairedDelta('p95Delta'), pairs,
-  };
-}
-
 function environmentFor(result, name, build) {
   const { species, timingKind, treeCount, rendererLabel, isSoftwareRenderer, canvas, blend, parallax, lodThresholdPx, frustumCulled } = result;
   assert.equal(species, name);
@@ -136,7 +118,10 @@ function percentile(sorted, fraction) {
   return sorted[lower] + (sorted[Math.ceil(position)] - sorted[lower]) * (position - lower);
 }
 
-async function sampleFocused(options, { elevationDeg, method, samples, warmupFrames }, percentile) {
+async function sampleConditions(options, focus, percentile) {
+  const conditions = focus.method ? [[focus.elevationDeg, focus.method]]
+    : [8, 45, 85].flatMap(elevation => ['tangram6', 'tangramLod'].map(method => [elevation, method]));
+  const { samples, warmupFrames } = focus;
   const { renderer, species, treeCount, lodThresholdPx, blend, parallax, signal, prepareElevation, prepareMethod, render, onProgress } = options;
   const gl = renderer.getContext();
   const timer = gl.getExtension('EXT_disjoint_timer_query_webgl2');
@@ -166,43 +151,46 @@ async function sampleFocused(options, { elevationDeg, method, samples, warmupFra
       collect();
     }
   }
+  const rows = [];
   try {
     onProgress(0);
-    prepareElevation(elevationDeg);
-    await nextFrame();
-    let stats;
-    for (let frame = 0; frame < warmupFrames + samples; frame++) {
-      collect();
-      if (pending.length >= 12) await waitForQueue(11);
-      stats = prepareMethod(method);
-      if (frame < warmupFrames) {
-        render();
-      } else {
-        const query = gl.createQuery();
-        if (!query) throw Error('Could not allocate a GPU timer query');
-        pending.push(query);
-        gl.beginQuery(timer.TIME_ELAPSED_EXT, query);
-        try {
-          render();
-        } finally {
-          gl.endQuery(timer.TIME_ELAPSED_EXT);
-        }
-      }
+    for (const [elevationDeg, method] of conditions) {
+      rawSamplesMs.length = 0;
+      prepareElevation(elevationDeg);
+      const stats = prepareMethod(method);
       await nextFrame();
+      for (let frame = 0; frame < warmupFrames + samples; frame++) {
+        collect();
+        if (pending.length >= 12) await waitForQueue(11);
+        if (frame < warmupFrames) {
+          render();
+        } else {
+          const query = gl.createQuery();
+          if (!query) throw Error('Could not allocate a GPU timer query');
+          pending.push(query);
+          gl.beginQuery(timer.TIME_ELAPSED_EXT, query);
+          try {
+            render();
+          } finally {
+            gl.endQuery(timer.TIME_ELAPSED_EXT);
+          }
+        }
+        await nextFrame();
+      }
+      collect();
+      await waitForQueue(0);
+      collect();
+      if (rawSamplesMs.length !== samples) throw Error(`Expected ${samples} GPU timings; collected ${rawSamplesMs.length}`);
+      const sorted = [...rawSamplesMs].sort((a, b) => a - b);
+      rows.push({
+        ...stats, method, elevationDeg, timingKind: 'gpu-query', rawSamplesMs: [...rawSamplesMs], sampleCount: sorted.length,
+        medianMs: percentile(sorted, 0.5), p95Ms: percentile(sorted, 0.95),
+      });
+      onProgress(rows.length / conditions.length);
     }
-    collect();
-    await waitForQueue(0);
-    collect();
-    if (rawSamplesMs.length !== samples) throw Error(`Expected ${samples} GPU timings; collected ${rawSamplesMs.length}`);
-    const sorted = [...rawSamplesMs].sort((a, b) => a - b);
-    const timingKind = 'gpu-query';
-    const row = {
-      ...stats, method, elevationDeg, timingKind, rawSamplesMs, sampleCount: rawSamplesMs.length,
-      medianMs: percentile(sorted, 0.5), p95Ms: percentile(sorted, 0.95),
-    };
-    onProgress(1);
     signal.throwIfAborted();
-    return { species, treeCount, lodThresholdPx, blend, parallax, frustumCulled: true, rendererLabel, isSoftwareRenderer, timingKind, rows: [row] };
+    return { species, treeCount, lodThresholdPx, blend, parallax, frustumCulled: true, rendererLabel, isSoftwareRenderer,
+      timingKind: 'gpu-query', rows };
   } finally {
     for (const query of pending) gl.deleteQuery(query);
   }
@@ -223,7 +211,7 @@ async function instrumentBundle(file, destination, focus) {
     `Could not verify the production forest benchmark runner and callbacks in ${file}`);
   const { index, groups: { prefix, runner } } = calls[0];
   const start = index + prefix.length;
-  const replacement = `(options=>(${sampleFocused})(options,${JSON.stringify(focus)},${percentile}))`;
+  const replacement = `(options=>(${sampleConditions})(options,${JSON.stringify(focus)},${percentile}))`;
   await writeFile(destination, html.slice(0, start) + replacement + html.slice(start + runner.length), { flag: 'wx' });
 }
 
@@ -280,67 +268,68 @@ function focusedSummary(blocks, smoke = false) {
   return { ...summary, orderBreakdown, bootstrap: { seed, replicates } };
 }
 
-async function focusedReport({ navigate, run, errors }, targets) {
-  const { species: name, elevationDeg, method } = focus;
-  const blocks = [];
-  let environment;
-  for (let index = 0; index < focus.blocks; index++) {
-    const pattern = index % 2 === 0 ? 'ABBA' : 'BAAB';
-    const blockOrder = pattern === 'ABBA' ? order : ['candidate', 'baseline', 'baseline', 'candidate'];
-    const runs = [];
-    for (const [pass, build] of blockOrder.entries()) {
-      console.error(`Measuring ${name} ${elevationDeg}° ${method}, block ${index + 1}/${focus.blocks} ${pattern}, pass ${pass + 1}/4 ${build}`);
-      await navigate(targets[build], { benchmark: `focus-${index}-${pass}`, theme: 'dark', lang: 'en' });
-      await waitForApp(run);
-      const result = await run(`(${benchmark})(${JSON.stringify(name)})`, 120_000);
-      const current = environmentFor(result, name, build);
-      environment ??= current;
-      assert.deepEqual(current, environment, `${name} ${build} changed the benchmark conditions`);
-      assert.deepEqual(errors, [], 'Chromium console or page errors');
-      const row = condition(result, elevationDeg, method, focus.samples);
-      assert.equal(row.rawSamplesMs.length, focus.samples);
-      assert.equal(row.sampleCount, row.rawSamplesMs.length);
-      assert(row.rawSamplesMs.every(ms => Number.isFinite(ms) && ms > 0));
-      runs.push({ build, ...row });
-    }
-    blocks.push({ pattern, order: blockOrder, runs, ...compareSamples(runs) });
-  }
-  for (const build of Object.keys(files)) {
-    const valid = blocks.reduce((sum, block) => sum + block[build].sampleCount, 0);
-    assert(valid >= focus.minSamplesPerBuild, `Only ${valid} valid ${build} hardware timings; need ${focus.minSamplesPerBuild}`);
-  }
-  return { files, ...environment, focus, blocks, ...focusedSummary(blocks, focus.smoke) };
-}
-
-const temp = await makeTemp('bench');
-const targets = focus && Object.fromEntries(Object.keys(files).map(build => [build, join(temp, `${build}.html`)]));
-if (focus) await Promise.all(Object.keys(files).map(build => instrumentBundle(files[build], targets[build], focus)));
-const report = await withChrome(temp, async browser => {
-  if (focus) return focusedReport(browser, targets);
-  const { navigate, run, errors } = browser;
+async function pairedReport({ navigate, run, errors }, targets, schedule) {
+  const conditions = focus ? [[focus.elevationDeg, focus.method]]
+    : elevations.flatMap(elevation => methods.map(method => [elevation, method]));
   const measurements = [];
   let environment;
-  for (const name of species) {
-    const runs = [];
-    for (const [index, build] of order.entries()) {
-      console.error(`Measuring ${name}, pass ${index + 1}/${order.length}, ${build}`);
-      // Reload even for B→B so warm-up and asset state are identical between passes.
-      await navigate(files[build], { benchmark: `${name}-${index}`, theme: 'dark', lang: 'en' });
-      await waitForApp(run);
-      const result = await run(`(${benchmark})(${JSON.stringify(name)})`, 120_000);
-      const current = environmentFor(result, name, build);
-      environment ??= current;
-      assert.deepEqual(current, environment, `${name} ${build} changed the benchmark conditions`);
-      assert.deepEqual(errors, [], 'Chromium console or page errors');
-      runs.push(result);
+  for (const name of focus ? [focus.species] : species) {
+    const tallies = conditions.map(() => []);
+    for (let index = 0; index < schedule.blocks; index++) {
+      const pattern = index % 2 === 0 ? 'ABBA' : 'BAAB';
+      const blockOrder = pattern === 'ABBA' ? order : ['candidate', 'baseline', 'baseline', 'candidate'];
+      const passes = [];
+      for (const [pass, build] of blockOrder.entries()) {
+        console.error(`Measuring ${name}, block ${index + 1}/${schedule.blocks} ${pattern}, pass ${pass + 1}/4 ${build}`);
+        await navigate(targets[build], { benchmark: `${name}-${index}-${pass}`, theme: 'dark', lang: 'en' });
+        await waitForApp(run);
+        const result = await run(`(${benchmark})(${JSON.stringify(name)})`, 120_000);
+        const current = environmentFor(result, name, build);
+        environment ??= current;
+        assert.deepEqual(current, environment, `${name} ${build} changed the benchmark conditions`);
+        assert.deepEqual(errors, [], 'Chromium console or page errors');
+        passes.push(conditions.map(([elevation, method]) => {
+          const row = condition(result, elevation, method, schedule.samples);
+          assert.equal(row.rawSamplesMs.length, schedule.samples);
+          assert.equal(row.sampleCount, row.rawSamplesMs.length);
+          assert(row.rawSamplesMs.every(ms => Number.isFinite(ms) && ms > 0));
+          assert(Number.isInteger(row.submittedTriangles) && row.submittedTriangles >= row.activeTriangles);
+          assert(Number.isInteger(row.drawCalls) && row.drawCalls > 0);
+          return { build, ...row };
+        }));
+      }
+      for (const [c, blocks] of tallies.entries()) {
+        const runs = passes.map(pass => pass[c]);
+        blocks.push({ pattern, order: blockOrder, runs, ...compareSamples(runs) });
+      }
     }
-    for (const elevation of elevations) {
-      for (const method of methods) measurements.push(summarize(runs, elevation, method));
+    for (const [c, [elevationDeg, method]] of conditions.entries()) {
+      const blocks = tallies[c];
+      for (const build of Object.keys(files)) {
+        const valid = blocks.reduce((sum, block) => sum + block[build].sampleCount, 0);
+        assert(valid >= schedule.minSamplesPerBuild, `Only ${valid} valid ${build} timings for ${name} ${elevationDeg}° ${method}`);
+      }
+      const summary = focusedSummary(blocks, schedule.smoke);
+      const geometry = Object.fromEntries(Object.keys(files).map(build => [build,
+        Object.fromEntries(['activeTriangles', 'submittedTriangles', 'drawCalls', 'meanShadedPct'].map(field => [
+          field, median(blocks.flatMap(block => block.runs.filter(run => run.build === build).map(run => run[field]))),
+        ])),
+      ]));
+      const gated = !schedule.smoke && elevationDeg !== 85;
+      const limitsPct = { median: 5, p95: 10 };
+      const upperCiPct = { median: summary.blockPaired.medianDelta.ci95Pct[1], p95: summary.blockPaired.p95Delta.ci95Pct[1] };
+      const passed = !gated || upperCiPct.median <= limitsPct.median && upperCiPct.p95 <= limitsPct.p95;
+      measurements.push({ species: name, elevationDeg, method, ...summary, geometry, gate: { gated, limitsPct, upperCiPct, passed }, blocks });
     }
   }
-  assert.equal(measurements.length, species.length * elevations.length * methods.length);
-  return { files, ...environment, order, measurements };
-});
+  return { files, ...environment, schedule, measurements, passed: measurements.every(item => item.gate.passed) };
+}
+
+const schedule = focus ?? { blocks: 8, samples: 13, minSamplesPerBuild: 200, smoke: false, warmupFrames: 12 };
+const temp = await makeTemp('bench');
+const targets = Object.fromEntries(Object.keys(files).map(build => [build, join(temp, `${build}.html`)]));
+await Promise.all(Object.keys(files).map(build => instrumentBundle(files[build], targets[build], schedule)));
+const report = await withChrome(temp, browser => pairedReport(browser, targets, schedule));
 
 const json = JSON.stringify(report, null, 2);
 if (output) {
@@ -356,3 +345,4 @@ if (output) {
   }
 }
 console.log(json);
+if (!report.passed) process.exitCode = 1;

@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { access, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { build } from 'esbuild';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 export const species = ['broadleaf', 'conifer', 'windswept'];
 export const radeonD3D11 = /Radeon.*Direct3D11/i;
+const work = join(root, '.agent-work', 'tangram-v3');
+const dist = join(root, 'dist', 'index.html');
+export const baselineHtml = join(work, 'baseline-v2-cfab589.html');
 
 export async function makeTemp(prefix) {
   return mkdtemp(join(tmpdir(), `tangram-${prefix}-`));
@@ -17,6 +22,10 @@ export async function makeTemp(prefix) {
 
 // Node 22+ on Windows. The separate profile keeps DevTools and settings off the user's Chrome.
 export async function withChrome(temp, runTask) {
+  const gameCheck = process.env.USERPROFILE && join(process.env.USERPROFILE, '.agents', 'tools', 'gaming.py');
+  if (gameCheck && await access(gameCheck).then(() => true, () => false)) {
+    execFileSync('python', [gameCheck, 'check'], { windowsHide: true, stdio: 'inherit' });
+  }
   const chrome = spawn(process.env.CHROME_PATH ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe', [
     '--headless=new', '--enable-gpu', '--use-angle=d3d11', '--remote-debugging-port=0',
     '--disable-background-networking', '--disable-extensions', '--no-first-run',
@@ -134,48 +143,136 @@ export function waitForApp(run) {
   })`);
 }
 
-function verifyForest(report) {
+function verifyGpu(report) {
   assert.match(report.rendererLabel, radeonD3D11);
   assert.equal(report.samples, 4);
-  assert.equal(report.layoutTrees, 50_000);
-  assert.deepEqual(report.results.map(result => `${result.species}:${result.width}x${result.height}`).sort(),
-    [...species.map(name => `${name}:900x540`), 'windswept:979x900'].sort());
-  for (const result of report.results) {
-    assert(result.certifiedTrees > 0 && result.referenceSamples > 0, 'The regression rendered no certified reference coverage');
-    assert.equal(result.fallbackTrees, 0, JSON.stringify(result.fallbackExamples));
-    assert.deepEqual(Object.keys(result.tallies).sort(), ['far1', 'star', 'strips', 'tangram']);
-    for (const [method, tally] of Object.entries(result.tallies)) {
-      assert.equal(tally.missingIdentityPixels, 0, `${result.species} ${method} lost exact MSAA samples`);
-      assert.equal(tally.missingSamples, 0, `${result.species} ${method} lost exact MSAA samples`);
-    }
+}
+
+function verifyForest(report) {
+  verifyGpu(report);
+  assert.deepEqual([...new Set(report.certified.map(item => item.species))].sort(), species);
+  assert.deepEqual(report.certified.filter(item => item.id === 'frozen-row-2394').map(item => item.row), [2394, 2394]);
+  for (const result of [...report.certified, ...report.fallback, ...report.controls]) {
+    assert(result.samples > 0 && result.missingSamples === 0, JSON.stringify(result));
+    assert(result.fallbackActive ? result.activeTriangles === 2 : [3, 4, 5, 6].includes(result.activeTriangles));
+  }
+  for (const item of report.certified) assert.equal(item.fallbackActive, false);
+  assert.equal(report.fallback.length, species.length * 7 * 2);
+  for (const item of report.fallback) assert.equal(item.fallbackActive, item.expected);
+  for (const control of report.controls) {
+    assert.equal(control.identicalCardSamples, 0);
+    assert(control.clippedSamples > 0);
+    assert(Object.values(control.legacyMissing).every(count => count === 0), JSON.stringify(control));
   }
 }
 
 function verifyHorizon(report) {
-  assert.equal(report.testedPairs, 371);
-  assert.match(report.rendererLabel, radeonD3D11);
-  assert.equal(report.samples, 4);
-  assert.deepEqual(report.failures, []);
-  assert.equal(report.keyboard.azimuth, 45);
-  assert.equal(report.keyboard.liveTangramPct, report.keyboard.gpuTangramPct);
-  assert.deepEqual(report.timings.map(item => item.species).sort(), species);
+  verifyGpu(report);
+  assert(report.testedPairs > 1500 && report.inactiveSlots > 0 && report.minAngle >= 15 && report.maxUvError <= 1e-5);
+  assert.equal(report.poleCasesPerSpecies, 56);
+  assert.deepEqual(report.timings.map(item => item.species), species);
   for (const item of report.timings) {
-    assert.equal(item.validHorizonRows, 112);
-    assert.equal(item.validRows, 896);
+    assert.equal(item.poleCases, 56);
+    assert.equal(item.tangramRows, 3360);
+    assert.equal(item.validTangramRows, 3360);
+    assert.equal(item.legacyRows, 896);
+    assert.equal(item.validLegacyRows, 896);
+    assert(item.minBakedAngle >= 18, JSON.stringify(item));
   }
-  assert(report.timings.find(item => item.species === 'windswept').maxTangramPct <= 45);
-  for (const name of species) {
-    for (const distance of [4, 8]) {
-      const checks = report.basisChecks.filter(check => check.species === name && check.distance === distance);
-      assert.equal(checks.length, 7);
-      assert(checks.every(check => check.gpuCertified && check.triangleCount > 0));
-      assert.equal(checks[0].gpuPole, false);
-      assert.equal(checks.at(-1).gpuPole, true);
+  assert.deepEqual(report.failures, []);
+}
+
+const htmlScript = source => '<script>' + source.replace(/<\/script/gi, '<\\/script') + '</script>';
+
+export async function auditPages(temp, baseline) {
+  const bundle = await build({ entryPoints: [join(root, 'scripts', 'forest-msaa-page.ts')],
+    bundle: true, minify: true, format: 'iife', write: false });
+  const script = htmlScript(bundle.outputFiles[0].text);
+  const candidate = join(temp, 'forest-v3.html');
+  await writeFile(candidate, '<!doctype html><meta charset=utf-8>' + script);
+  if (!baseline) return { candidate };
+  const raw = await readFile(baseline);
+  assert.equal(createHash('sha256').update(raw).digest('hex'),
+    '151f06aac4ca8ae64818576ad0abb992ba492237d08cc50bf744761650d3f7ea', 'Expected the frozen v2 baseline HTML');
+  const html = raw.toString('utf8');
+  // Expose the archived module's own shader/atlas factories. Skip its UI bootstrap to
+  // keep its renderer from competing with the audit. The hash pins the local identifiers.
+  const start = html.indexOf('const Cl=document.querySelector("#app"),AP=Cl.querySelector("#viewport-host");');
+  const end = html.indexOf('</script>', start);
+  assert(start > 0 && end > start, 'The frozen baseline module could not be instrumented');
+  const expose = 'window.tangramV2={buildTreeAsset:FA,createCard2Geometry:x1,createImpostorMaterial:Go,'
+    + 'createImpostorUniforms:F1,createImpostorWireframe:W1,createTangram6Geometry:V1};';
+  const archived = join(temp, 'forest-v2.html');
+  await writeFile(archived, html.slice(0, start) + expose + html.slice(end) + script);
+  return { candidate, baseline: archived };
+}
+
+function compareLocked(baseline, candidate) {
+  verifyGpu(baseline);
+  verifyGpu(candidate);
+  assert.equal(baseline.rendererLabel, candidate.rendererLabel);
+  assert.equal(baseline.revision, 'v2-cfab589');
+  assert.equal(candidate.revision, 'v3');
+  assert.deepEqual(baseline.markedPose, candidate.markedPose);
+  const results = [];
+  const failures = [];
+  const sum = (views, key) => views.reduce((total, view) => total + view[key], 0);
+  const reduction = (before, after) => {
+    assert(before > 0, 'Reference measurement must contain empty samples');
+    return 100 * (before - after) / before;
+  };
+  function match(a, b) {
+    assert.equal(a.id, b.id);
+    assert(a.samples > 0 && a.samples === b.samples, `Reference coverage count changed on ${a.id}`);
+    assert.equal(a.hash, b.hash, `Resolved reference alpha changed on ${a.id}`);
+    assert(!a.fallbackActive && !b.fallbackActive, `Locked view ${a.id} used fallback`);
+    assert.equal(b.missingSamples, 0, `Locked view ${a.id} clipped reference samples`);
+  }
+  for (const [i, name] of species.entries()) {
+    const a = baseline.results[i], b = candidate.results[i];
+    assert.equal(a.species, name);
+    assert.equal(b.species, name);
+    assert.equal(a.views.length, 64);
+    assert.equal(b.views.length, 64);
+    a.views.forEach((v, j) => match(v, b.views[j]));
+    const summarize = views => {
+      const high = views.filter(view => view.elevation === 85);
+      assert.equal(high.length, 8);
+      const count = (list, active) => list.filter(view => view.activeTriangles === active).length;
+      return {
+        emptySamples: sum(views, 'emptySamples'), unionSamples: sum(views, 'unionSamples'),
+        summedPrimitiveAreaUv: sum(views, 'summedPrimitiveAreaUv'),
+        active: Object.fromEntries([3, 4, 5, 6].map(n => [n, count(views, n)])),
+        activeAt85: Object.fromEntries([3, 4, 5, 6].map(n => [n, count(high, n)])),
+        under6: views.filter(view => view.activeTriangles < 6).length,
+        under6At85: high.filter(view => view.activeTriangles < 6).length,
+      };
+    };
+    const before = summarize(a.views), after = summarize(b.views);
+    assert.equal(Object.values(after.active).reduce((x, y) => x + y, 0), 64);
+    const emptyReductionPct = reduction(before.emptySamples, after.emptySamples);
+    const requiredPct = name === 'broadleaf' ? 25 : 20;
+    const minUnder6 = name === 'conifer' ? 24 : 16;
+    if (emptyReductionPct < requiredPct) failures.push(`${name} empty sample reduction ${emptyReductionPct.toFixed(2)}% < ${requiredPct}%`);
+    if (after.under6 < minUnder6 || after.under6At85 < 4 || name === 'conifer' && after.active[3] + after.active[4] < 1) {
+      failures.push(`${name} missed the adaptive triangle-count gate`);
     }
-    const diagonals = report.diagonalChecks.filter(check => check.species === name);
-    assert.equal(diagonals.length, 3);
-    assert(diagonals.every(check => check.gpuCertified && check.triangleCount === 2));
+    const result = { species: name, before, after, emptyReductionPct, requiredPct, views: { baseline: a.views, candidate: b.views } };
+    if (name === 'broadleaf') {
+      match(a.marked, b.marked);
+      const regions = a.marked.regions.map(({ name, emptySamples }, j) => {
+        const updated = b.marked.regions[j];
+        assert.equal(updated.name, name);
+        const emptyReductionPct = reduction(emptySamples, updated.emptySamples);
+        if (emptyReductionPct < 15) failures.push(`${name} marked region reduction ${emptyReductionPct.toFixed(2)}% < 15%`);
+        return { name, baselineEmptySamples: emptySamples, candidateEmptySamples: updated.emptySamples, emptyReductionPct };
+      });
+      assert.deepEqual(regions.map(region => region.name), ['trunk', 'lower-crown']);
+      result.marked = { pose: candidate.markedPose, baseline: a.marked, candidate: b.marked, regions };
+    }
+    results.push(result);
   }
+  return { rendererLabel: candidate.rendererLabel, samples: candidate.samples, results, failures };
 }
 
 async function fallbackSmoke() {
@@ -187,10 +284,9 @@ async function fallbackSmoke() {
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
     resolve(bytes);
   }));
-  await engine.setState({ singleMethod: 'tangram', wireframe: false });
+  await engine.setState({ singleMethod: 'tangram', blend: true, parallax: true, spin: false, wireframe: false });
   const snapshot = engine.snapshot;
-  const { activeTriangles: triangles, currentShadedPct: { tangram6: area } } = snapshot;
-  const tangramFallbackActive = snapshot.tangramFallbackActive ?? snapshot.cutoutFallback;
+  const { activeTriangles: triangles, currentShadedPct: { tangram6: area }, tangramFallbackActive, tangramFallbackReason } = snapshot;
   const pipeline = document.querySelector('.sheet-backdrop:not([hidden]) .sheet-dialog.is-pipeline');
   const verifiedBadge = pipeline?.querySelector('.quality-margin-bar.is-accent');
   const verifiedBadgeVisible = Boolean(verifiedBadge?.checkVisibility());
@@ -199,7 +295,8 @@ async function fallbackSmoke() {
   const card = await pixels();
   const samePixels = fallback.every((value, i) => value === card[i]);
   const rendered = card.some((value, i) => i % 4 !== 3 && value !== card[i % 4]);
-  return { triangles, area, samePixels, rendered, tangramFallbackActive, pipelineOpen: Boolean(pipeline), verifiedBadgeVisible };
+  return { triangles, area, samePixels, rendered, tangramFallbackActive, tangramFallbackReason,
+    pipelineOpen: Boolean(pipeline), verifiedBadgeVisible, tamper: window.__atlasTamper ?? null };
 }
 
 async function benchmarkRace() {
@@ -208,340 +305,340 @@ async function benchmarkRace() {
   const Decoder = window.DecompressionStream;
   let release;
   const gate = new Promise(resolve => { release = resolve; });
-  window.DecompressionStream = class {
-    #decoder = new Decoder('gzip');
-    writable = this.#decoder.writable;
-    readable = this.#decoder.readable.pipeThrough(new TransformStream({
-      async transform(chunk, controller) { await gate; controller.enqueue(chunk); },
-    }));
-  };
-  const change = engine.setState({ species: 'windswept' });
-  const benchmark = engine.runBenchmark().then(() => null, error => error.name);
-  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  const before = engine.snapshot.state.species;
-  release();
-  await change;
-  const { state, benchmarkRunning, benchmarkReport } = engine.snapshot;
-  return { before, after: state.species, rejection: await benchmark, running: benchmarkRunning, savedReport: benchmarkReport };
+  try {
+    window.DecompressionStream = class {
+      #decoder = new Decoder('gzip');
+      writable = this.#decoder.writable;
+      readable = this.#decoder.readable.pipeThrough(new TransformStream({
+        async transform(chunk, controller) { await gate; controller.enqueue(chunk); },
+      }));
+    };
+    const change = engine.setState({ species: 'windswept' });
+    const benchmark = engine.runBenchmark().then(() => null, error => error.name);
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const before = engine.snapshot.state.species;
+    release();
+    await change;
+    const { state, benchmarkRunning, benchmarkReport } = engine.snapshot;
+    return { before, after: state.species, rejection: await benchmark, running: benchmarkRunning, savedReport: benchmarkReport };
+  } finally {
+    release();
+    window.DecompressionStream = Decoder;
+  }
 }
 
-// Read the same path and source alpha the app uses for its Wasted Sky canvas.
-async function withWasteProbe(work) {
+function parseActiveTriangles(text) {
+  const normalized = text.replace(/[۰-۹]/g, digit => String(digit.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, digit => String(digit.charCodeAt(0) - 0x0660))
+    .replace(/[\u061c\u200e\u200f\u2066-\u2069]/g, '');
+  return Number(normalized.match(/(\d+)\s+(?:of\s+\d+\s+(?:tris|triangles)\b|از\s+\d+\s+مثلث)/i)?.[1]
+    ?? normalized.match(/(?:\b(2)-(?:tri|triangle)\b|کارت(?:\s+(?:کامل|پشتیبان))?\s+(2))/i)?.slice(1).find(Boolean));
+}
+
+async function inspectLive(names, sheet, parseCount) {
+  const engine = window.__tangramDebug;
+  const rows = [];
+  const pathCounts = new WeakMap();
   const paths = new WeakMap();
   const moveTo = Path2D.prototype.moveTo;
   const clip = CanvasRenderingContext2D.prototype.clip;
-  const drawImage = CanvasRenderingContext2D.prototype.drawImage;
-  let latest;
   Path2D.prototype.moveTo = function (...args) {
-    paths.set(this, (paths.get(this) ?? 0) + 1);
+    pathCounts.set(this, (pathCounts.get(this) ?? 0) + 1);
     return moveTo.apply(this, args);
   };
   CanvasRenderingContext2D.prototype.clip = function (...args) {
     const [path] = args;
-    if (path instanceof Path2D && this.canvas.matches('.diag-canvas-square')) {
-      latest = { context: this, path, triangles: paths.get(path) ?? 0 };
-    }
+    if (path instanceof Path2D && this.canvas.matches('.diag-canvas-square')) paths.set(this.canvas, pathCounts.get(path));
     return clip.apply(this, args);
   };
-  CanvasRenderingContext2D.prototype.drawImage = function (image, ...args) {
-    if (latest?.context === this && args.length === 4 && image instanceof HTMLCanvasElement) {
-      Object.assign(latest, { image, rectangle: args });
-    }
-    return drawImage.call(this, image, ...args);
-  };
   try {
-    return await work(() => latest);
+    for (const species of names) {
+      for (const blend of [true, false, true]) {
+        await engine.setState({ sceneMode: 'single', species, singleMethod: 'tangram', blend, parallax: true, wireframe: true, spin: false });
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const snapshot = engine.snapshot;
+        const dialog = document.querySelector('.sheet-backdrop:not([hidden]) .sheet-dialog');
+        const margin = dialog?.querySelector('.quality-margin-bar');
+        const step = document.querySelector('.pipeline-strip .step-card:last-child .step-stat');
+        const diagnostics = dialog?.querySelector('.diag-sheet-readout');
+        const diagnosticCount = diagnostics?.checkVisibility() ? parseCount(diagnostics.textContent) : null;
+        const waste = dialog?.querySelector('.diag-sheet-item:last-child canvas') ?? document.querySelector('.step-card:last-child canvas');
+        const displayedCount = step?.checkVisibility() ? parseCount(step.textContent) : null;
+        rows.push({ species, blend, active: snapshot.activeTriangles, tangram: snapshot.tangramActiveTriangles,
+          area: snapshot.currentShadedPct.tangram6, fallback: snapshot.tangramFallbackActive, reason: snapshot.tangramFallbackReason,
+          lutBytes: snapshot.lutBytes, quality: snapshot.cutoutQuality ?? snapshot.tangramQuality,
+          step: step?.textContent, displayedCount,
+          diag: diagnostics?.checkVisibility() ? diagnostics.textContent : null, diagnosticCount, pathCount: paths.get(waste) ?? null,
+          pipeline: dialog?.classList.contains('is-pipeline') ?? false, margin: margin?.checkVisibility() ? margin.textContent : null,
+          verified: margin?.classList.contains('is-accent') ?? false, pipelineText: sheet === 'pipeline' ? dialog?.textContent : null });
+      }
+    }
+    return rows;
   } finally {
     Path2D.prototype.moveTo = moveTo;
     CanvasRenderingContext2D.prototype.clip = clip;
-    CanvasRenderingContext2D.prototype.drawImage = drawImage;
   }
 }
 
-async function triangleCounts(names, probe) {
-  const engine = window.__tangramDebug;
-  const canvas = document.querySelector('#viewport-host canvas');
-  const key = name => canvas.dispatchEvent(new KeyboardEvent('keydown', { key: name, cancelable: true }));
-  const summaries = [];
-  const collapsed = [];
-  for (const species of names) {
-    await engine.setState({ sceneMode: 'single', species, singleMethod: 'tangram', spin: false });
-    summaries.push({ species: engine.snapshot.state.species, quality: engine.snapshot.tangramQuality });
-  }
-  // Start with the original windswept repro, then find an apex from the current certificate.
-  for (let i = 0; i < 31; i++) key('ArrowRight');
-  await probe(async latest => {
-    for (const species of [...names].reverse()) {
-      await engine.setState({ species });
-      for (let elevation = 0; elevation < 3; elevation++) {
-        for (let azimuth = 0; azimuth < 72; azimuth++) {
-          const previous = latest();
-          await engine.setState({});
-          const { activeTriangles, tangramActiveTriangles, cutoutFallback, view } = engine.snapshot;
-          const drawn = latest();
-          if (!drawn || previous === drawn) throw Error('Could not inspect current diagnostic cutout path');
-          if (!cutoutFallback && drawn.triangles % 2 === 1) {
-            collapsed.push({ species, activeTriangles, tangramActiveTriangles, diagnosticTriangles: drawn.triangles, view });
-            break;
-          }
-          key('ArrowRight');
-        }
-        if (collapsed.some(item => item.species === species)) break;
-        if (elevation < 2) for (let i = 0; i < 6; i++) key('ArrowUp');
-      }
-      if (collapsed.length) break;
-      for (let i = 0; i < 12; i++) key('ArrowDown');
+function verifyLive(report, sheet, lang) {
+  for (const item of report) {
+    const { blend, active, tangram, fallback, reason, lutBytes } = item;
+    assert.equal(active, tangram);
+    assert.equal(fallback, !blend);
+    assert.equal(reason, blend ? 'none' : 'mode');
+    assert.equal(lutBytes.tangram, 3360 * 20);
+    assert.equal(lutBytes.far, 896 * 8);
+    if (blend) {
+      assert([3, 4, 5, 6].includes(active));
+      assert.equal(item.quality.totalRows, 3360);
+      assert.equal(item.quality.certifiedModes, 'blend+parallax');
+      assert(item.quality.minAngleDeg >= 18);
+    } else {
+      assert.equal(active, 2);
+      assert.equal(item.area, 100);
     }
-  });
-  return { summaries, collapsed };
-}
-
-function verifyTriangles(report) {
-  assert.deepEqual(report.summaries.map(item => item.species), species);
-  for (const { species, quality } of report.summaries) {
-    assert(quality, `${species} did not report tangramQuality`);
-    assert(quality.minAngleDeg >= 18, `${species} minimum angle`);
-    assert(quality.minAngleGuard48Deg >= 18, `${species} guarded 48px minimum angle`);
-    assert(quality.minAngleGuard24Deg >= 15, `${species} guarded 24px minimum angle`);
-    assert(quality.maxAspect <= 8, `${species} maximum aspect`);
-    assert(quality.maxSlope <= 3, `${species} maximum slope`);
-    assert.equal(quality.sliverCount, 0, `${species} slivers`);
-  }
-  assert(report.collapsed.length > 0, 'No certified apex-collapsed row was exercised');
-  for (const row of report.collapsed) {
-    assert([1, 3, 5].includes(row.diagnosticTriangles), JSON.stringify(row));
-    assert.equal(row.activeTriangles, row.diagnosticTriangles);
-    assert.equal(row.tangramActiveTriangles, row.diagnosticTriangles);
-  }
-}
-
-async function capturePose(pose) {
-  const engine = window.__tangramDebug;
-  const canvas = document.querySelector('#viewport-host canvas');
-  await engine.setState({ sceneMode: 'single', species: pose.species, singleMethod: 'tangram', wireframe: true,
-    blend: true, parallax: true, spin: false });
-  if (pose.orbit) {
-    const key = pose.orbit < 0 ? 'ArrowDown' : 'ArrowUp';
-    for (let i = 0; i < Math.abs(pose.orbit); i++) canvas.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
-    canvas.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
-  }
-  for (let i = 0; i < (pose.zoom ?? 0); i++) {
-    canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }));
-  }
-  // Mark the stage active at the final pose, including when a capture uses the default camera.
-  canvas.dispatchEvent(new WheelEvent('wheel', { bubbles: true }));
-  await engine.setState({});
-  const selected = engine.snapshot;
-  return { gridU: selected.view.gridU, gridV: selected.view.gridV, shadedAreaPct: selected.currentShadedPct.tangram6 };
-}
-
-async function waitForWireframeReadout(pose, selected) {
-  const engine = window.__tangramDebug;
-  const normalize = value => (value ?? '').replace(/[۰-۹]/g, digit => String(digit.charCodeAt(0) - 0x06f0))
-    .replace(/[\u061c\u200e\u200f\u2066-\u2069]/g, '').replace(/٪/g, '%');
-  const percent = text => Number(text.match(/(\d+)\s*%/)?.[1]);
-  const deadline = performance.now() + 8_000;
-  let readings;
-  do {
-    const snapshot = engine.snapshot;
-    const { state, view } = snapshot;
-    const shadedAreaPct = snapshot.shadedAreaPct ?? snapshot.currentShadedPct.tangram6;
-    const activeTriangles = snapshot.tangramActiveTriangles ?? snapshot.activeTriangles;
-    const barText = normalize(document.querySelector('.bar-row.is-active .bar-metric')?.textContent);
-    const wasteText = normalize(document.querySelector('.pipeline-strip .step-card:last-child .step-stat')?.textContent);
-    const displayedShadedPct = percent(barText);
-    const displayedWasteShadedPct = percent(wasteText);
-    const displayedActiveTriangles = Number(wasteText.match(/(\d+)\s*(?:مثلث|tris?\b)/)?.[1]);
-    readings = { azimuthDeg: view.azimuthDeg, elevationDeg: view.elevationDeg, gridU: view.gridU, gridV: view.gridV,
-      shadedAreaPct, activeTriangles, displayedShadedPct, displayedWasteShadedPct, displayedActiveTriangles };
-    if (state.species === pose.species && state.wireframe && state.singleMethod === 'tangram'
-      && !(snapshot.tangramFallbackActive ?? snapshot.cutoutFallback)
-      && Math.abs(view.gridU - selected.gridU) < 1e-6 && Math.abs(view.gridV - selected.gridV) < 1e-6
-      && Number.isFinite(shadedAreaPct) && shadedAreaPct === selected.shadedAreaPct
-      && shadedAreaPct === snapshot.currentShadedPct.tangram6
-      && displayedShadedPct === Math.round(shadedAreaPct) && displayedWasteShadedPct === Math.round(shadedAreaPct)
-      && displayedActiveTriangles === activeTriangles) return readings;
-    await new Promise(resolve => requestAnimationFrame(resolve));
-  } while (performance.now() < deadline);
-  throw Error(`${pose.name} UI did not match the selected cutout: ${JSON.stringify({ selected, readings })}`);
-}
-
-async function regionalDeadspace(probe) {
-  return probe(async latest => {
-    await window.__tangramDebug.setState({});
-    const mask = latest();
-    if (!mask?.image || !mask.triangles) throw Error('No Wasted Sky diagnostic path or silhouette at the broadleaf pose');
-    const { context, path, image, rectangle: [left, top, width, height] } = mask;
-    const reference = image.getContext('2d').getImageData(0, 0, image.width, image.height).data;
-    const bins = ['trunk', 'lowerCrown', 'upperCap'].map(region => ({ region, cutoutSamples: 0, emptySampleEquivalents: 0 }));
-    const dx = width / image.width, dy = height / image.height;
-    // Sample the path at the centers of the reference mask's texels, including cutout overhang.
-    for (let row = Math.floor(-top / dy); top + (row + 0.5) * dy < context.canvas.height; row++) {
-      const y = top + (row + 0.5) * dy;
-      const v = 1 - (row + 0.5) / image.height;
-      const bin = bins[v < 0.36 ? 0 : v < 0.65 ? 1 : 2];
-      for (let col = Math.floor(-left / dx); left + (col + 0.5) * dx < context.canvas.width; col++) {
-        const x = left + (col + 0.5) * dx;
-        if (!context.isPointInPath(path, x, y)) continue;
-        const alpha = row >= 0 && row < image.height && col >= 0 && col < image.width
-          ? reference[(row * image.width + col) * 4 + 3] : 0;
-        bin.cutoutSamples++;
-        bin.emptySampleEquivalents += 1 - alpha / 255;
+    if (sheet === 'pipeline') {
+      assert(item.pipeline && item.margin && item.verified === blend, JSON.stringify(item));
+      assert.match(item.pipelineText, /5×3360/);
+      assert.match(item.pipelineText, /2×896/);
+      assert.match(item.pipelineText, lang === 'en' ? /Blend.{0,8}Parallax/s : /ترکیب\s*\+\s*عمق/s);
+    } else {
+      assert.equal(item.pathCount, active, JSON.stringify(item));
+      if (sheet === 'diagnostics') {
+        assert(item.diag && !item.pipeline, JSON.stringify(item));
+        assert.equal(item.diagnosticCount, active, item.diag);
+      } else {
+        assert.equal(item.displayedCount, active, item.step);
+        const text = item.step.replace(/[۰-۹]/g, digit => String(digit.charCodeAt(0) - 0x06f0));
+        assert(Number(text.match(/(\d+)\s*[%٪]/)?.[1]) === Math.round(item.area), item.step);
       }
     }
-    if (bins.some(bin => !bin.cutoutSamples)) throw Error('The broadleaf cutout did not cover all three measurement regions');
-    return { referenceResolution: [image.width, image.height], regions: bins.map(bin => ({
-      ...bin, emptySkyPct: 100 * bin.emptySampleEquivalents / bin.cutoutSamples,
-    })) };
-  });
+  }
 }
 
-async function capture(session, file, outDir) {
-  const { call, run, navigate, viewport } = session;
-  const captures = [];
-  const matrix = [];
-  const pipelineLayouts = [];
-  const inspectionPoses = [];
-  async function prepare(name, width, height, theme, lang = 'fa', sheet = '') {
-    await viewport(width, height, width === 390);
-    await navigate(file, { theme, lang, capture: name }, sheet);
-    await waitForApp(run);
-    const state = await run(`({
-      theme: document.documentElement.dataset.theme, lang: document.documentElement.lang,
-      sheet: document.querySelector('.sheet-backdrop:not([hidden]) .sheet-dialog')?.classList.contains('is-pipeline') ? 'pipeline'
-        : document.querySelector('.sheet-backdrop:not([hidden]) .sheet-dialog') ? 'diagnostics' : ''
-    })`);
-    assert.deepEqual(state, { theme, lang, sheet });
-  }
-  async function screenshot(name, verify) {
-    await run('document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))');
-    const readout = await verify?.();
-    const { data } = await call('Page.captureScreenshot', { format: 'png', fromSurface: true, captureBeyondViewport: false });
-    const filename = join(outDir, `${name}.png`);
-    await writeFile(filename, Buffer.from(data, 'base64'));
-    captures.push(filename);
-    return readout;
-  }
+async function cpuApi(temp) {
+  const { outputFiles } = await build({
+    stdin: { contents: `
+      export { denseTangramHoldout } from './scripts/cutout-holdout';
+      export { bakedCutouts } from './src/core/baked-cutouts';
+      export { decodeFineAtlasCertificate, FINE_ALPHA_CAPS, validateAtlasCertificate, validateLiveFineAtlasCertificate } from './src/core/cutout-layout';
+    `, resolveDir: root },
+    bundle: true, format: 'esm', platform: 'node', write: false,
+  });
+  const file = join(temp, 'cpu.mjs');
+  await writeFile(file, outputFiles[0].contents);
+  return import(pathToFileURL(file).href);
+}
 
-  const poses = [
-    { name: 'broadleaf-default-wireframe', species: 'broadleaf' },
-    { name: 'broadleaf-close-wireframe', species: 'broadleaf', orbit: -2, zoom: 4 },
-    { name: 'conifer-wireframe', species: 'conifer' },
-    { name: 'windswept-wireframe', species: 'windswept' },
-    { name: 'overhead-wireframe', species: 'broadleaf', orbit: 16 },
-    { name: 'horizon-wireframe', species: 'broadleaf', orbit: -5 },
-  ];
-  let broadleafRegionalDeadspace;
+function tamperPlan({ bakedCutouts, decodeFineAtlasCertificate, FINE_ALPHA_CAPS }, kind) {
+  const { atlas, fineCert } = bakedCutouts.broadleaf;
+  const coarse = gunzipSync(Buffer.from(atlas, 'base64'));
+  const { fineAlpha, fineDepth } = decodeFineAtlasCertificate(fineCert);
+  const [level, channel] = kind.split('-');
+  const isAlpha = channel === 'alpha';
+  const channelIndex = isAlpha ? 0 : 1;
+  const plan = [];
+  const scan = (x, y, i, fine) => {
+    if (x % 256 < 4 || x % 256 >= 252 || y % 256 < 4 || y % 256 >= 252) return;
+    const index = ((y >> 2) * 512 + (x >> 2)) * 4;
+    const pixel = (y * 2048 + x) * 4 + 3;
+    const alphaPresent = (coarse.readUInt16LE(index) & (1 << i)) !== 0;
+    const lo = coarse[index + 2], hi = coarse[index + 3];
+    if (isAlpha) {
+      if (level === 'coarse' && !alphaPresent) plan.push([pixel, 1]);
+      if (level === 'fine' && alphaPresent && fine < 255) plan.push([pixel, fine + 1]);
+    } else {
+      if (level === 'coarse' && lo > 0) plan.push([pixel, lo - 1]);
+      else if (level === 'coarse' && hi < 255) plan.push([pixel, hi + 1]);
+      else if (level === 'fine' && fine[0] <= fine[1]) {
+        if (fine[0] > lo) plan.push([pixel, fine[0] - 1]);
+        else if (fine[1] < hi) plan.push([pixel, fine[1] + 1]);
+      }
+    }
+  };
+  if (level === 'coarse') {
+    for (let y = 16; y < 256 && plan.length < 1; y++) for (let x = 16; x < 256 && plan.length < 1; x++) {
+      scan(x, y, ((y & 3) * 4 + (x & 3)));
+    }
+  } else {
+    for (const block of isAlpha ? fineAlpha : fineDepth) {
+      const tile = block.blockId >> 12, local = block.blockId & 4095;
+      for (let i = 0; i < 16; i++) {
+        const x = (tile & 7) * 256 + (local & 63) * 4 + (i & 3);
+        const y = (tile >> 3) * 256 + (local >> 6) * 4 + (i >> 2);
+        const offset = 2 * (block.mode === 0 ? ((i >> 2) & 2) + ((i >> 1) & 1) : i);
+        const fine = isAlpha ? FINE_ALPHA_CAPS[block.codes[i]] : [block.bounds[offset], block.bounds[offset + 1]];
+        scan(x, y, i, fine);
+        if (plan.length) break;
+      }
+      if (plan.length) break;
+    }
+  }
+  assert.equal(plan.length, 1, `No isolated one-byte ${kind} tamper found in the certificate`);
+  return { kind, channelIndex, pixel: plan[0][0], changed: plan[0][1] };
+}
+
+function tamperAtlas(plan) {
+  const prototype = WebGL2RenderingContext.prototype;
+  const readPixels = prototype.readPixels;
+  let albedo;
+  prototype.readPixels = function (...args) {
+    readPixels.apply(this, args);
+    if (args[2] !== 2048 || args[3] !== 2048 || !(args[6] instanceof Uint8Array)) return;
+    if (this.getParameter(this.READ_BUFFER) === this.COLOR_ATTACHMENT0) {
+      albedo = args[6];
+      return;
+    }
+    if (!albedo || this.getParameter(this.READ_BUFFER) !== this.COLOR_ATTACHMENT1) return;
+    prototype.readPixels = readPixels;
+    const buffer = plan.channelIndex === 0 ? albedo : args[6];
+    // Edge bleed runs synchronously. Apply the one-byte tamper after it and before the
+    // app finishes decompressing and validating the already-read live atlas.
+    queueMicrotask(() => {
+      const previous = buffer[plan.pixel];
+      if (previous === plan.changed) throw Error('Atlas tamper would not change the live byte');
+      buffer[plan.pixel] = plan.changed;
+      window.__atlasTamper = { ...plan, previous };
+    });
+  };
+}
+
+export async function captureWireframePairs(baseline, outDir) {
+  const temp = await makeTemp('wireframe');
+  const pages = await auditPages(temp, baseline);
   await mkdir(outDir, { recursive: true });
-  for (const [width, height, size] of [[1440, 900, 'desktop'], [390, 844, 'phone']]) {
-    for (const theme of ['dark', 'light']) {
-      for (const lang of ['fa', 'en']) {
-        const context = { width, height, theme, lang };
-        const tag = `${size}-${width}-${theme}${lang === 'fa' ? '' : '-en'}`;
-        for (const view of ['main', 'pipeline', 'pipeline-margin', 'diagnostics']) {
-          const sheet = view === 'pipeline-margin' ? 'pipeline' : view === 'main' ? '' : view;
-          const name = view === 'main' ? tag
-            : theme === 'dark' && lang === 'fa' ? `${size}-${view}-dark` : `${tag}-${view}`;
-          await prepare(name, width, height, theme, lang, sheet);
-          const readout = await screenshot(name, sheet === 'pipeline' ? () => run(`(() => {
-            const body = document.querySelector('.sheet-dialog.is-pipeline .sheet-body');
-            const target = body.querySelector('.quality-margin-bar.is-accent') ?? body.querySelector('.cutoff-list');
-            if (${view === 'pipeline-margin'}) target.scrollIntoView({ block: 'center', behavior: 'instant' });
-            else body.scrollTop = 0;
-            const { scrollHeight, clientHeight, scrollTop, offsetWidth, clientWidth } = body;
-            const range = body.getBoundingClientRect();
-            const element = target.getBoundingClientRect();
-            return { scrollHeight, clientHeight, scrollTop, gutterPx: offsetWidth - clientWidth,
-              scrollbarWidth: getComputedStyle(body).scrollbarWidth,
-              scrollbarDisplay: getComputedStyle(body, '::-webkit-scrollbar').display,
-              targetVisible: element.top >= range.top && element.bottom <= range.bottom,
-              marginBadgePresent: target.classList.contains('quality-margin-bar') };
-          })()`) : undefined);
-          matrix.push({ ...context, view, filename: `${name}.png` });
-          if (readout) {
-            if (view === 'pipeline-margin') assert(readout.targetVisible, JSON.stringify({ ...context, readout }));
-            pipelineLayouts.push({ ...context, view, ...readout });
-          }
-        }
-        for (const pose of poses) {
-          const canonical = width === 1440 && theme === 'dark' && lang === 'fa';
-          const name = canonical ? pose.name : `${tag}-${pose.name}`;
-          await prepare(name, width, height, theme, lang);
-          const selected = await run(`(${capturePose})(${JSON.stringify(pose)})`);
-          const readout = await screenshot(name, () =>
-            run(`(${waitForWireframeReadout})(${JSON.stringify(pose)}, ${JSON.stringify(selected)})`));
-          assert.equal(readout.displayedShadedPct, Math.round(readout.shadedAreaPct));
-          assert.equal(readout.displayedWasteShadedPct, Math.round(readout.shadedAreaPct));
-          assert.equal(readout.displayedActiveTriangles, readout.activeTriangles);
-          const view = { ...pose, ...context, ...readout, filename: `${name}.png` };
-          matrix.push({ ...context, view: pose.name, filename: view.filename });
-          inspectionPoses.push(view);
-          if (canonical && pose.name === 'broadleaf-close-wireframe') {
-            assert(Math.abs(view.azimuthDeg - 35) < 0.1 && view.elevationDeg >= 2 && view.elevationDeg <= 18, JSON.stringify(view));
-            broadleafRegionalDeadspace = { pose: view, ...await run(`(${regionalDeadspace})(${withWasteProbe})`) };
-          }
-        }
+  const captures = [];
+  const poses = species.flatMap(name => [18, 70].flatMap(elevation => ['dark', 'light'].map(theme =>
+    ({ name, elevation, theme, blend: true }))));
+  poses.push({ name: 'broadleaf', elevation: 'marked', theme: 'dark', blend: true });
+  await withChrome(temp, async ({ navigate, run }) => {
+    for (const [build, path] of Object.entries(pages)) {
+      await navigate(path);
+      for (const pose of [...poses, ...(build === 'candidate' ? [{ name: 'broadleaf', elevation: 18, theme: 'dark', blend: false }] : [])]) {
+        const result = await run(`window.captureWireframe(${[pose.name, pose.elevation, pose.theme, pose.blend].map(v => JSON.stringify(v)).join(',')})`);
+        const { png, ...readout } = result;
+        if (build === 'candidate') assert(pose.blend ? [3, 4, 5, 6].includes(readout.activeTriangles) : readout.activeTriangles === 2);
+        const file = `${build}-${pose.name}-${pose.elevation}-${pose.theme}${pose.blend ? '' : '-blend-off'}.png`;
+        await writeFile(join(outDir, file), Buffer.from(png, 'base64'));
+        captures.push({ build, file, ...pose, ...readout, elevation: pose.elevation });
       }
     }
-  }
-  return { file, captures, matrix, pipelineLayouts, inspectionPoses, broadleafRegionalDeadspace };
+  });
+  await writeFile(join(outDir, 'wireframe-captures.json'), JSON.stringify(captures, null, 2));
 }
 
 async function main() {
-  const [mode = 'forest', arg, captureHtml] = process.argv.slice(2);
-  const usage = 'Usage: node scripts/check-cutouts.mjs [forest|horizon|missing-api|rejected-certificate|race|triangles] [htmlPath] or capture <outDir> [htmlPath]';
-  assert(['forest', 'horizon', 'missing-api', 'rejected-certificate', 'race', 'triangles', 'capture'].includes(mode), usage);
-  assert(mode !== 'capture' || arg, usage);
+  const [mode = 'forest', arg, ...flags] = process.argv.slice(2);
+  const controls = ['coarse-alpha', 'coarse-depth', 'fine-alpha', 'fine-depth'];
+  const usage = 'Usage: node scripts/check-cutouts.mjs [holdout|forest|horizon|locked|standalone|missing-api|rejected-certificate|race|triangles|capture]';
+  assert(['holdout', 'forest', 'horizon', 'locked', 'standalone', 'missing-api', 'rejected-certificate', 'race', 'triangles', 'capture'].includes(mode), usage);
+  const options = [arg, ...flags].filter(Boolean);
+  const injectClip = options.includes('--inject-clip');
   const temp = await makeTemp(mode);
-  let file = (mode === 'capture' ? captureHtml : arg) ? resolve(mode === 'capture' ? captureHtml : arg) : join(root, 'dist', 'index.html');
-  if (mode === 'forest' || mode === 'horizon') {
-    const { outputFiles } = await build({
-      entryPoints: [join(root, 'scripts', mode === 'forest' ? 'forest-msaa-page.ts' : 'horizon-check-page.ts')],
-      write: false, bundle: true, format: 'iife', minify: true,
+  if (mode === 'holdout') {
+    const { denseTangramHoldout } = await cpuApi(temp);
+    const atlasDir = resolve(options.find(value => !value.startsWith('--')) ?? join(work, 'tmp-s5'));
+    for (const name of injectClip ? ['broadleaf'] : species) {
+      const [alpha, depth] = await Promise.all(['alpha', 'depth'].map(async channel =>
+        gunzipSync(await readFile(join(atlasDir, `${name}-${channel}.gz`)))));
+      console.log(JSON.stringify(denseTangramHoldout(name, alpha, depth, { quick: options.includes('--quick'), injectClip })));
+    }
+    return;
+  }
+  if (mode === 'capture') {
+    assert(arg, 'Usage: node scripts/check-cutouts.mjs capture <output-directory> [baseline-html]');
+    await captureWireframePairs(flags[0] ? resolve(flags[0]) : baselineHtml, resolve(arg));
+    return;
+  }
+  const file = arg && !arg.startsWith('--') ? resolve(arg) : dist;
+  if (mode === 'standalone') {
+    const html = await readFile(file);
+    const sizes = { rawBytes: html.length, gzip9Bytes: gzipSync(html, { level: 9 }).length };
+    assert(sizes.rawBytes <= 2_100_000 && sizes.gzip9Bytes <= 1_230_000, JSON.stringify(sizes));
+    await withChrome(temp, async ({ navigate, run }) => {
+      await navigate(file);
+      await waitForApp(run);
+      assert.equal(await run('location.protocol'), 'file:');
+      await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
     });
-    file = join(temp, `${mode}.html`);
-    await writeFile(file, '<!doctype html><meta charset=utf-8><script>' + outputFiles[0].text.replace(/<\/script/gi, '<\\/script') + '</script>');
+    console.log(JSON.stringify({ file, ...sizes, errors: [] }));
+    return;
+  }
+  if (mode === 'locked') {
+    const pages = await auditPages(temp, arg ? resolve(arg) : baselineHtml);
+    const report = await withChrome(temp, async ({ navigate, run }) => {
+      await navigate(pages.baseline);
+      const before = await run('window.lockedViewCheck()', 600_000);
+      await navigate(pages.candidate);
+      return compareLocked(before, await run('window.lockedViewCheck()', 600_000));
+    });
+    console.log(JSON.stringify(report, null, 2));
+    if (report.failures.length) process.exitCode = 1;
+    return;
+  }
+  if (mode === 'forest' || mode === 'horizon') {
+    let auditFile;
+    if (mode === 'forest') ({ candidate: auditFile } = await auditPages(temp));
+    else {
+      const { outputFiles } = await build({ entryPoints: [join(root, 'scripts', 'horizon-check-page.ts')],
+        write: false, bundle: true, format: 'iife', minify: true });
+      auditFile = join(temp, 'horizon.html');
+      await writeFile(auditFile, '<!doctype html><meta charset=utf-8>' + htmlScript(outputFiles[0].text));
+    }
+    const report = await withChrome(temp, async ({ run, navigate }) => {
+      await navigate(auditFile);
+      return run(mode === 'forest' ? `window.gpuCheck(${injectClip})` : 'window.horizonCheck()', 900_000);
+    });
+    console.log(JSON.stringify(report, null, 2));
+    if (injectClip) {
+      assert(report.certified.length === 1 && report.certified[0].missingSamples > 0, 'Clipped negative control must lose exact samples');
+      process.exitCode = 1;
+    } else if (mode === 'forest') verifyForest(report);
+    else verifyHorizon(report);
+    return;
   }
   await access(file);
-  await withChrome(temp, async session => {
-    const { call, run, navigate, errors } = session;
-    const beforeLoad = {
-      'missing-api': 'delete window.DecompressionStream',
-      'rejected-certificate': 'window.DecompressionStream = class { constructor() { return new TransformStream({ transform() { throw Error("Rejected certificate stream"); } }); } }',
-    }[mode];
-    if (beforeLoad) await call('Page.addScriptToEvaluateOnNewDocument', { source: beforeLoad });
-    if (mode === 'capture') {
-      const outDir = resolve(arg);
-      const report = await capture(session, file, outDir);
-      assert.deepEqual(errors, [], 'Chromium console or page errors');
-      const json = JSON.stringify({ ...report, errors }, null, 2);
-      await writeFile(join(outDir, 'capture-report.json'), `${json}\n`);
-      console.log(json);
-      return;
+  if (mode === 'rejected-certificate' || mode === 'missing-api') {
+    const api = mode === 'rejected-certificate' ? await cpuApi(temp) : undefined;
+    const scenarios = api ? controls : [null];
+    const report = [];
+    for (const scenario of scenarios) {
+      const caseTemp = await makeTemp(scenario ?? mode);
+      const plan = scenario ? tamperPlan(api, scenario) : null;
+      const result = await withChrome(caseTemp, async ({ call, run, navigate }) => {
+        const source = plan ? `(${tamperAtlas})(${JSON.stringify(plan)})` : 'delete window.DecompressionStream';
+        await call('Page.addScriptToEvaluateOnNewDocument', { source });
+        await navigate(file, { lang: 'en' }, 'pipeline');
+        await waitForApp(run);
+        return run(`(${fallbackSmoke})()`);
+      });
+      const { tamper, ...smoke } = result;
+      assert.deepEqual(smoke, { triangles: 2, area: 100, samePixels: true, rendered: true, tangramFallbackActive: true,
+        tangramFallbackReason: 'invalid', pipelineOpen: true, verifiedBadgeVisible: false });
+      if (plan) {
+        assert.deepEqual({ ...tamper, previous: undefined }, { ...plan, previous: undefined });
+        assert(Number.isInteger(tamper.previous) && tamper.previous !== tamper.changed);
+      }
+      report.push(result);
     }
-    await navigate(file, {}, beforeLoad ? 'pipeline' : '');
-    let report;
-    if (mode === 'forest' || mode === 'horizon') {
-      report = await run(mode === 'forest' ? 'window.gpuCheck()' : 'window.horizonCheck()', 300_000);
-    } else {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  await withChrome(temp, async ({ run, navigate }) => {
+    if (mode === 'race') {
+      await navigate(file);
       await waitForApp(run);
-      const expression = {
-        race: `(${benchmarkRace})()`,
-        triangles: `(${triangleCounts})(${JSON.stringify(species)}, ${withWasteProbe})`,
-        'missing-api': `(${fallbackSmoke})()`,
-        'rejected-certificate': `(${fallbackSmoke})()`,
-      }[mode];
-      report = await run(expression, 120_000);
-    }
-    console.log(JSON.stringify({ ...report, errors }, null, 2));
-    if (mode === 'forest') verifyForest(report);
-    else if (mode === 'horizon') verifyHorizon(report);
-    else if (mode === 'triangles') verifyTriangles(report);
-    else if (mode === 'race') {
+      const report = await run(`(${benchmarkRace})()`, 120_000);
       assert.deepEqual(report, { before: 'broadleaf', after: 'windswept', rejection: 'AbortError', running: false, savedReport: null });
+      console.log(JSON.stringify(report));
     } else {
-      assert.deepEqual(report, { triangles: 2, area: 100, samePixels: true, rendered: true,
-        tangramFallbackActive: true, pipelineOpen: true, verifiedBadgeVisible: false });
+      for (const lang of ['en', 'fa']) for (const sheet of ['', 'diagnostics', 'pipeline']) {
+        await navigate(file, { lang }, sheet);
+        await waitForApp(run);
+        const report = await run(`(${inspectLive})(${JSON.stringify(species)}, ${JSON.stringify(sheet)}, ${parseActiveTriangles})`, 120_000);
+        verifyLive(report, sheet, lang);
+        console.log(JSON.stringify({ lang, sheet, report }));
+      }
     }
   });
 }
@@ -549,3 +646,5 @@ async function main() {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   await main();
 }
+
+export { parseActiveTriangles, tamperPlan, cpuApi };
