@@ -70,7 +70,7 @@ export function stripHeight(hemiBasis: boolean) {
 
 const band = (code: number) => TANGRAM_BAND_MIN + code * BAND_SCALE;
 
-function miterTriangle(triangle: CutoutTriangle, pad: number): CutoutTriangle {
+function miterTriangle(triangle: CutoutTriangle, pad: number, outerEdges = 7): CutoutTriangle {
   const corner = (i: number): CutoutPoint => {
     const [x, y] = triangle[i];
     const prev = triangle[(i + 2) % 3], next = triangle[(i + 1) % 3];
@@ -79,8 +79,15 @@ function miterTriangle(triangle: CutoutTriangle, pad: number): CutoutTriangle {
     const aLength = Math.hypot(ax, ay), bLength = Math.hypot(bx, by);
     const aX = ax / aLength, aY = ay / aLength;
     const bX = bx / bLength, bY = by / bLength;
+    const seam = Math.min(pad, CUTOUT_SEAM_PAD);
+    const incoming = outerEdges & (1 << ((i + 2) % 3)) ? pad : seam;
+    const outgoing = outerEdges & (1 << i) ? pad : seam;
+    if (incoming !== outgoing) {
+      const determinant = aX * bY - aY * bX;
+      return [x + (outgoing * aX - incoming * bX) / determinant, y + (outgoing * aY - incoming * bY) / determinant];
+    }
     const denominator = 1 + (aX * bX + aY * bY);
-    return [x + pad * (aY + bY) / denominator, y - pad * (aX + bX) / denominator];
+    return [x + outgoing * (aY + bY) / denominator, y - outgoing * (aX + bX) / denominator];
   };
   return [corner(0), corner(1), corner(2)];
 }
@@ -253,12 +260,53 @@ export function guardToBin(g: number): number {
   return Math.min(1024 * MAX_CERTIFIED_CARD_GUARD, Math.max(0, Math.ceil(1024 * g) || 0));
 }
 
+const tangramEdgeMasks = new WeakMap<TangramRow, Uint8Array>();
+
+export function tangramGuardMasks(row: TangramRow): Uint8Array {
+  const cached = tangramEdgeMasks.get(row);
+  if (cached) return cached;
+  const outer = new Uint8Array(row.triangles.length).fill(7);
+  const groups = row.triangles.map((_, i) => 1 << i);
+  const points: CutoutPoint[] = row.vertices.map(([x, y]) =>
+    [Math.round((x - TANGRAM_COORD_MIN) / TANGRAM_COORD_STEP), Math.round((y - TANGRAM_COORD_MIN) / TANGRAM_COORD_STEP)]);
+  const edges = row.triangles.flatMap((triangle, face) => triangle.map((a, corner) =>
+    ({ a, b: triangle[(corner + 1) % 3], face, corner, opposite: -1 })));
+  const seams = [];
+  for (const [i, edge] of edges.entries()) {
+    const opposite = edges.findIndex(({ a, b }) => a === edge.b && b === edge.a);
+    edge.opposite = opposite;
+    if (opposite > i) {
+      const a = points[edge.a], b = points[edge.b];
+      seams.push({ edge, lengthSquared: (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 });
+    }
+  }
+  seams.sort((a, b) => b.lengthSquared - a.lengthSquared);
+  for (const { edge } of seams) {
+    const opposite = edges[edge.opposite];
+    if (groups[edge.face] === groups[opposite.face]) continue;
+    const group = groups[edge.face] | groups[opposite.face];
+    const containsFace = (face: number) => (group & (1 << face)) !== 0;
+    const convex = edges.every(({ a, b, face, opposite }) =>
+      !containsFace(face) || (opposite >= 0 && containsFace(edges[opposite].face))
+      || edges.every(vertex => !containsFace(vertex.face) || cross(points[a], points[b], points[vertex.a]) >= 0));
+    if (!convex) continue;
+
+    // Every point within the guard satisfies the convex group's shifted outer half-planes.
+    // Orient the internal edges toward that point. A sink in the triangulation tree contains it.
+    for (let face = 0; face < groups.length; face++) if (containsFace(face)) groups[face] = group;
+    outer[edge.face] &= ~(1 << edge.corner);
+    outer[opposite.face] &= ~(1 << opposite.corner);
+  }
+  tangramEdgeMasks.set(row, outer);
+  return outer;
+}
+
 export function decodeGuardedTriangle(row: TangramRow, triIndex: number, guardBin: number): CutoutTriangle | null {
   const indices = row.valid && row.triangles[triIndex];
   if (!indices) return null;
   const [a, b, c] = indices;
   const triangle: CutoutTriangle = [row.vertices[a], row.vertices[b], row.vertices[c]];
-  return miterTriangle(triangle, guardToBin(guardBin / 1024) / 1024);
+  return miterTriangle(triangle, guardToBin(guardBin / 1024) / 1024, tangramGuardMasks(row)[triIndex]);
 }
 
 export function packTangramTexture(bytes?: Uint8Array): { data: Uint8Array<ArrayBuffer>; rows: TangramRow[] } {

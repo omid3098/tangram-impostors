@@ -13,7 +13,8 @@ import { createDiagnostics, tangramTriangles, triangleUnionArea } from './diagno
 import {
   createCard2Geometry, createFar1Geometry, createImpostorDepthMaterial, createImpostorMaterial,
   createImpostorUniforms, createImpostorWireframe, createStar16Geometry, createStrips16Geometry,
-  createTangram6Geometry, msaaGuardRadius, perspectiveReferenceCardGuard, setImpostorBounds,
+  createTangram6Geometry, defaultFramebufferMsaaRadius, msaaGuardRadius, perspectiveReferenceCardGuard,
+  prepareTangramLut, setImpostorBounds,
   WIREFRAME_COLORS, WIREFRAME_HALO_COLORS, type ImpostorMethod,
 } from './shaders';
 
@@ -160,7 +161,7 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
   const gl = renderer.getContext();
   const samples = gl.getParameter(gl.SAMPLES) as number;
-  const msaaRadius = msaaGuardRadius(samples);
+  let msaaRadius = defaultFramebufferMsaaRadius(renderer, samples);
   let asset: TreeAsset;
   try {
     asset = await buildTreeAsset(renderer, 'broadleaf');
@@ -341,6 +342,9 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
   let frameRequest = 0;
   let disposed = false;
   const lifetime = new AbortController();
+  canvas.addEventListener('webglcontextrestored', () => {
+    msaaRadius = msaaGuardRadius(gl.getParameter(gl.SAMPLES) as number);
+  }, { signal: lifetime.signal });
   const listeners = new Set<(snapshot: EngineSnapshot) => void>();
   const viewEye = new THREE.Vector3();
   const presetPosition = new THREE.Vector3();
@@ -916,7 +920,7 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
     }
     uniforms.uTreeRadius.value = asset.radius;
     uniforms.uCutoutLut.value = asset.cutoutLut;
-    uniforms.uTangramLut.value = asset.tangramLut;
+    uniforms.uTangramLut.value = prepareTangramLut(asset);
     uniforms.uTangramValid.value = asset.tangramAssetValid;
     uniforms.uAlbedoAtlas.value = asset.albedoAtlas;
     uniforms.uNormalDepthAtlas.value = asset.normalDepthAtlas;

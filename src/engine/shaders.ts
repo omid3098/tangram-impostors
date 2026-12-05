@@ -4,11 +4,11 @@ import {
   CUTOUT_NEAR, CUTOUT_SEAM_PAD, CUTOUT_SUBDIV, CUTOUT_TRI_COUNT, CUTOUT_VIEW_EPSILON,
   LEGACY_CUTOUT_CELLS, MAX_CERTIFIED_CARD_GUARD, MAX_PARALLAX_SHIFT, STAR_RADIUS_UV, STAR_RAYS, STRIPS_ROWS,
   TANGRAM_BAND_MAX, TANGRAM_BAND_MIN, TANGRAM_FAR_MAX, TANGRAM_FAR_MIN,
-  TANGRAM_COORD_MIN, TANGRAM_HORIZON_ROWS_PER_TIER, TANGRAM_LUT_WIDTH, TANGRAM_TOTAL_ROWS,
-  TANGRAM_TEX_ROWS_PER_SCANLINE, TANGRAM_UPPER_ROWS, TANGRAM_UPPER_ROWS_PER_TIER,
+  TANGRAM_COORD_MIN, TANGRAM_COORD_STEP, TANGRAM_HORIZON_ROWS_PER_TIER, TANGRAM_TOTAL_ROWS,
+  TANGRAM_TEX_HEIGHT, TANGRAM_TEX_ROWS_PER_SCANLINE, TANGRAM_UPPER_ROWS, TANGRAM_UPPER_ROWS_PER_TIER,
   TILE_GUTTER, TILE_SIZE, type SingleMethodId, type ThemeId, type TreeAsset,
 } from '../core/types';
-import { LEGACY_FAR_OFFSET, LEGACY_STAR_OFFSET, LEGACY_STRIPS_OFFSET } from '../core/cutout-layout';
+import { LEGACY_FAR_OFFSET, LEGACY_STAR_OFFSET, LEGACY_STRIPS_OFFSET, tangramGuardMasks } from '../core/cutout-layout';
 
 export type ImpostorMethod = Exclude<SingleMethodId, 'mesh'>;
 
@@ -288,37 +288,36 @@ vec2 miterOffset(vec2 uv, vec2 prev, vec2 next, float pad) {
 }
 
 #ifdef TANGRAM
-uvec4 tangramWord(int row, int word) {
-  return texelFetch(uTangramLut, ivec2(${TANGRAM_LUT_WIDTH} * (row & ${TANGRAM_TEX_ROWS_PER_SCANLINE - 1}) + word, row >> 7), 0);
-}
-
-vec2 tangramVertex(int row, uint index) {
-  uvec4 data = tangramWord(row, int(index >> 1u));
-  return ${TANGRAM_COORD_MIN} + vec2((index & 1u) == 0u ? data.xy : data.zw) * (1.5 / 255.0);
+vec2 tangramVertex(uint packedVertex) {
+  return ${TANGRAM_COORD_MIN} + vec2(packedVertex & 255u, packedVertex >> 8u) * (1.5 / 255.0);
 }
 
 vec2 tangramUV(int row, float guard, out int activeCount) {
   activeCount = 2;
   if (!uBlend || !uParallax || !uTangramValid || uIsShadow || row >= ${TANGRAM_TOTAL_ROWS}
     || !(guard <= ${MAX_CERTIFIED_CARD_GUARD})) return fallbackUV();
-  uvec4 header = tangramWord(row, 4);
-  uint word = header.r | (header.g << 8u) | (header.b << 16u) | (header.a << 24u);
-  if (word == 0xffffffffu) return fallbackUV();
-  activeCount = 3 + int(word & 3u);
-  uint triangle = uint(aTriCorner.x);
-  if (triangle >= uint(activeCount)) return vec2(0.0);
-
-  uvec3 indices = uvec3(0u, 1u, 2u);
-  if (triangle != 0u) {
-    uint pair = (word >> (2u + 6u * (triangle - 1u))) & 63u;
-    indices = uvec3(pair >> 3u, pair & 7u, triangle + 2u);
-  }
-  uint corner = uint(aTriCorner.y);
-  vec2 uv = tangramVertex(row, indices[corner]);
-  vec2 prev = tangramVertex(row, indices[(corner + 2u) % 3u]);
-  vec2 next = tangramVertex(row, indices[(corner + 1u) % 3u]);
+  int triangle = int(aTriCorner.x);
+  uvec4 data = texelFetch(uTangramLut, ivec2(6 * (row & ${TANGRAM_TEX_ROWS_PER_SCANLINE - 1}) + triangle, row >> 7), 0);
+  activeCount = int(data.w & 7u);
+  if (activeCount == 2) return fallbackUV();
+  if (triangle >= activeCount) return vec2(0.0);
+  int corner = int(aTriCorner.y);
+  int previous = (corner + 2) % 3;
+  vec2 uv = tangramVertex(data[corner]);
+  vec2 prev = tangramVertex(data[previous]);
+  vec2 next = tangramVertex(data[(corner + 1) % 3]);
   float guardBin = min(384.0, ceil(1024.0 * max(guard, ${CUTOUT_SEAM_PAD})));
-  return uv + miterOffset(uv, prev, next, guardBin / 1024.0);
+  float pad = guardBin / 1024.0;
+  uint mask = data.w >> 3u;
+  float incoming = (mask & (1u << uint(previous))) == 0u ? ${CUTOUT_SEAM_PAD} : pad;
+  float outgoing = (mask & (1u << uint(corner))) == 0u ? ${CUTOUT_SEAM_PAD} : pad;
+  vec2 a = normalize(uv - prev);
+  vec2 b = normalize(next - uv);
+  if (incoming == outgoing) {
+    vec2 sum = a + b;
+    return uv + outgoing * vec2(sum.y, -sum.x) / (1.0 + dot(a, b));
+  }
+  return uv + (outgoing * a - incoming * b) / (a.x * b.y - a.y * b.x);
 }
 
 #ifdef TANGRAM_PROBE
@@ -746,6 +745,35 @@ void main() {
 }
 `;
 
+export function prepareTangramLut(asset: TreeAsset) {
+  const texture = asset.tangramLut;
+  if (!texture || texture.type === THREE.UnsignedShortType) return texture;
+  const width = 6 * TANGRAM_TEX_ROWS_PER_SCANLINE;
+  const data = new Uint16Array(width * TANGRAM_TEX_HEIGHT * 4);
+  for (const [rowIndex, row] of asset.tangramRows.entries()) {
+    const masks = tangramGuardMasks(row);
+    const vertices = row.vertices.map(([x, y]) =>
+      Math.round((x - TANGRAM_COORD_MIN) / TANGRAM_COORD_STEP)
+      | (Math.round((y - TANGRAM_COORD_MIN) / TANGRAM_COORD_STEP) << 8));
+    for (let triangle = 0; triangle < 6; triangle++) {
+      const offset = (rowIndex * 6 + triangle) * 4;
+      const indices = row.triangles[triangle];
+      if (indices) {
+        data[offset] = vertices[indices[0]];
+        data[offset + 1] = vertices[indices[1]];
+        data[offset + 2] = vertices[indices[2]];
+      }
+      data[offset + 3] = row.valid ? row.triCount | ((masks[triangle] ?? 0) << 3) : 2;
+    }
+  }
+  // The certified payload stays compact on disk. A draw fetches three UVs and the guard flags together.
+  texture.image = { data, width, height: TANGRAM_TEX_HEIGHT };
+  texture.type = THREE.UnsignedShortType;
+  texture.internalFormat = 'RGBA16UI';
+  texture.needsUpdate = true;
+  return texture;
+}
+
 export function createImpostorUniforms(asset: TreeAsset, viewPosition: THREE.Vector3, hasMsaa: boolean) {
   const sunDirection = { value: new THREE.Vector3(-0.45, 0.76, 0.47).normalize() };
   return {
@@ -753,7 +781,7 @@ export function createImpostorUniforms(asset: TreeAsset, viewPosition: THREE.Vec
     uCardHalfExtent: { value: asset.cardHalfExtent },
     uTreeRadius: { value: asset.radius },
     uCutoutLut: { value: asset.cutoutLut },
-    uTangramLut: { value: asset.tangramLut },
+    uTangramLut: { value: prepareTangramLut(asset) },
     uTangramValid: { value: asset.tangramAssetValid },
     uAlbedoAtlas: { value: asset.albedoAtlas },
     uNormalDepthAtlas: { value: asset.normalDepthAtlas },
@@ -781,6 +809,35 @@ function hasStandardAngleTargets(gl: WebGLRenderingContext | WebGL2RenderingCont
     standardAngleTargets.set(gl, standard);
   }
   return standard;
+}
+
+export function defaultFramebufferMsaaRadius(renderer: THREE.WebGLRenderer, samples: number) {
+  const gl = renderer.getContext();
+  if (samples !== 4 || !hasStandardAngleTargets(gl)) return msaaGuardRadius(samples);
+  const viewport = renderer.getViewport(new THREE.Vector4());
+  const clearColor = renderer.getClearColor(new THREE.Color());
+  const clearAlpha = renderer.getClearAlpha();
+  // The polygon fits inside 0.405 px even with D3D11's 1/256-pixel vertex snapping.
+  const geometry = new THREE.CircleGeometry(0.399, 32);
+  const material = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false, depthTest: false, depthWrite: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, material));
+  const camera = new THREE.OrthographicCamera(-0.5, 0.5, 0.5, -0.5, 0, 2);
+  camera.position.z = 1;
+  const pixel = new Uint8Array(4);
+  try {
+    renderer.setViewport(0, 0, 1, 1);
+    renderer.setClearColor(0, 1);
+    renderer.render(scene, camera);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    // Full red means every sample lies inside the polygon on this context's actual default target.
+    return msaaGuardRadius(samples, pixel[0] === 255);
+  } finally {
+    renderer.setViewport(viewport);
+    renderer.setClearColor(clearColor, clearAlpha);
+    geometry.dispose();
+    material.dispose();
+  }
 }
 
 export function createImpostorMaterial(method: ImpostorMethod, uniforms: ImpostorUniforms,
