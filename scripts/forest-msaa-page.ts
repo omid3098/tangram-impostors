@@ -225,8 +225,8 @@ async function gpuCheck(injectClip = false) {
           if (injectClip && item.id !== 'frozen-row-2394') continue;
           for (const instanced of injectClip ? [false] : [false, true]) {
             const result = measureView(renderer, asset, item, { instanced }, undefined, false, injectClip);
-            const expected = selectTangramRow(item.dir, item.distance).rowIndex;
-            if (result.fallbackActive || !result.samples || item.id === 'frozen-row-2394' && result.row !== frozenPose.row) {
+            const expected = selectTangramRow(item.dir, item.distance, asset.nearSplitR).rowIndex;
+            if (result.fallbackActive || !result.samples || result.row !== expected) {
               throw Error(`Certified sweep selected invalid geometry: ${JSON.stringify({ species, expected, instanced, ...result })}`);
             }
             certified.push({ species, instanced, expected, ...result });

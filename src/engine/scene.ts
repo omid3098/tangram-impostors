@@ -4,7 +4,7 @@ import { effectiveTangram, exceedsCertifiedCardGuard } from '../core/cutout-layo
 import { buildTreeAsset, computeCutoutAreaForTri } from '../core/cutouts';
 import { cutoutRowAt, horizonCutoutRow, selectCutoutRow, selectTangramRow, selectViewTriangle } from '../core/octahedral';
 import {
-  ATLAS_CELLS, CUTOUT_FALLBACK, CUTOUT_NEAR, CUTOUT_ROW_COUNT, CUTOUT_SUBDIV, CUTOUT_VIEW_EPSILON, TANGRAM_TOTAL_ROWS,
+  ATLAS_CELLS, CUTOUT_FALLBACK, CUTOUT_NEAR, CUTOUT_ROW_COUNT, CUTOUT_SUBDIV, CUTOUT_VIEW_EPSILON,
   type BenchmarkReport, type EngineController, type EngineSnapshot, type EngineState, type ForestElevationPreset, type ForestMethodId,
   type LanguageId, type SpeciesId, type ThemeId, type TreeAsset,
 } from '../core/types';
@@ -151,9 +151,9 @@ function activeTrianglesForRow(asset: TreeAsset, row: number, method: Exclude<Im
 
 function tangramState(asset: TreeAsset, dir: [number, number, number], distance: number,
   cardGuard: number, blend: boolean, parallax: boolean) {
-  const { rowIndex } = selectTangramRow(dir, distance);
+  const { rowIndex } = selectTangramRow(dir, distance, asset.nearSplitR);
   return effectiveTangram(asset.tangramRows[rowIndex] ?? asset.tangramRows[0], rowIndex, {
-    blend, parallax, cardGuard, validAsset: asset.tangramAssetValid, inDomain: rowIndex < TANGRAM_TOTAL_ROWS,
+    blend, parallax, cardGuard, validAsset: asset.tangramAssetValid, inDomain: rowIndex < asset.tangramRows.length, rowCount: asset.tangramRows.length,
   });
 }
 
@@ -224,7 +224,7 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
   // Share the Float32 guard between CPU reporting and vertex shaders at the certification limit.
   const singleCardGuard = { value: 0 };
   // Share the CPU selection at octahedral seams, where numerical rounding can change the LUT row.
-  const singleTangramRow = { value: TANGRAM_TOTAL_ROWS };
+  const singleTangramRow = { value: asset.tangramRows.length };
   const tangramRowFor = (method: ImpostorMethod) => method === 'tangram' ? singleTangramRow : undefined;
   const materials = new Map(methods.map((method) =>
     [method, createImpostorMaterial(method, uniforms, samples, singleCardGuard, tangramRowFor(method))]));
@@ -921,6 +921,8 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
     uniforms.uTreeRadius.value = asset.radius;
     uniforms.uCutoutLut.value = asset.cutoutLut;
     uniforms.uTangramLut.value = prepareTangramLut(asset);
+    uniforms.uNearSplitInvDist.value = asset.nearSplitR ? 1 / asset.nearSplitR : 0;
+    uniforms.uTangramRowCount.value = asset.tangramRows.length;
     uniforms.uTangramValid.value = asset.tangramAssetValid;
     uniforms.uAlbedoAtlas.value = asset.albedoAtlas;
     uniforms.uNormalDepthAtlas.value = asset.normalDepthAtlas;

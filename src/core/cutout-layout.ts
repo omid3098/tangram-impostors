@@ -1,7 +1,7 @@
 import {
   ATLAS_CERT_BLOCK, ATLAS_SIZE, CUTOUT_SEAM_PAD, FAR_LUT_WIDTH, MAX_CERTIFIED_CARD_GUARD, STAR_RADIUS_UV, STAR_RAYS,
   STRIPS_LUT_WIDTH, STRIPS_ROWS, TANGRAM_BAND_MAX, TANGRAM_BAND_MIN, TANGRAM_BYTES_PER_ROW, TANGRAM_COORD_MIN,
-  TANGRAM_COORD_STEP, TANGRAM_FAR_MAX, TANGRAM_FAR_MIN, TANGRAM_INVALID_WORD, TANGRAM_TEX_HEIGHT,
+  TANGRAM_COORD_STEP, TANGRAM_FAR_MAX, TANGRAM_FAR_MIN, TANGRAM_INVALID_WORD, TANGRAM_TEX_ROWS_PER_SCANLINE,
   TANGRAM_TEX_WIDTH, TANGRAM_TOTAL_ROWS, TILE_SIZE, V2_TANGRAM_LUT_WIDTH,
   type CutoutPoint, type CutoutPolygon, type CutoutShapes, type EffectiveTangramState, type FineAtlasCertificate,
   type TangramFallbackReason, type TangramRow,
@@ -242,7 +242,7 @@ export function encodeTangramRow(vertices: readonly [number, number][], triangle
 }
 
 export function effectiveTangram(row: TangramRow, rowIndex: number, opts: {
-  blend: boolean; parallax: boolean; cardGuard: number; validAsset: boolean; inDomain: boolean; isShadow?: boolean;
+  blend: boolean; parallax: boolean; cardGuard: number; validAsset: boolean; inDomain: boolean; rowCount?: number; isShadow?: boolean;
 }): EffectiveTangramState {
   const { blend, parallax, cardGuard, validAsset, inDomain, isShadow } = opts;
   let reason: TangramFallbackReason = 'none';
@@ -250,7 +250,7 @@ export function effectiveTangram(row: TangramRow, rowIndex: number, opts: {
   else if (isShadow) reason = 'invalid';
   else if (!Number.isFinite(cardGuard) || exceedsCertifiedCardGuard(cardGuard)) reason = 'guard';
   else if (!validAsset || !inDomain || !row.valid || !Number.isInteger(rowIndex)
-    || rowIndex < 0 || rowIndex >= TANGRAM_TOTAL_ROWS) reason = 'invalid';
+    || rowIndex < 0 || rowIndex >= (opts.rowCount ?? TANGRAM_TOTAL_ROWS)) reason = 'invalid';
   const useCardFallback = reason !== 'none';
   return { useCardFallback, reason, activeTriangles: useCardFallback ? 2 : row.triCount, rowIndex, cardGuard };
 }
@@ -309,10 +309,10 @@ export function decodeGuardedTriangle(row: TangramRow, triIndex: number, guardBi
   return miterTriangle(triangle, guardToBin(guardBin / 1024) / 1024, tangramGuardMasks(row)[triIndex]);
 }
 
-export function packTangramTexture(bytes?: Uint8Array): { data: Uint8Array<ArrayBuffer>; rows: TangramRow[] } {
-  const data = new Uint8Array(TANGRAM_TEX_WIDTH * TANGRAM_TEX_HEIGHT * 4).fill(255);
-  const rows = new Array<TangramRow>(TANGRAM_TOTAL_ROWS).fill(INVALID_TANGRAM_ROW);
-  if (bytes?.length === TANGRAM_TOTAL_ROWS * TANGRAM_BYTES_PER_ROW) {
+export function packTangramTexture(bytes?: Uint8Array, rowCount = TANGRAM_TOTAL_ROWS): { data: Uint8Array<ArrayBuffer>; rows: TangramRow[] } {
+  const data = new Uint8Array(TANGRAM_TEX_WIDTH * Math.ceil(rowCount / TANGRAM_TEX_ROWS_PER_SCANLINE) * 4).fill(255);
+  const rows = new Array<TangramRow>(rowCount).fill(INVALID_TANGRAM_ROW);
+  if (bytes?.length === rowCount * TANGRAM_BYTES_PER_ROW) {
     for (let i = 0; i < rows.length; i++) {
       const row = decodeTangramRow(bytes, i);
       if (!row.valid) continue;

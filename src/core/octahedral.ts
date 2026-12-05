@@ -4,7 +4,7 @@ import {
   ATLAS_CELLS, ATLAS_GRID, ATLAS_SIZE, CUTOUT_CELLS, CUTOUT_FALLBACK, CUTOUT_FAR, CUTOUT_HORIZON_TIER_ROWS,
   CUTOUT_MIN_SIN, CUTOUT_NEAR, CUTOUT_SUBDIV, CUTOUT_TRI_COUNT, CUTOUT_UPPER_ROWS, CUTOUT_VIEW_EPSILON,
   LEGACY_CUTOUT_CELLS, TANGRAM_HORIZON_ROWS_PER_TIER, TANGRAM_TOTAL_ROWS, TANGRAM_UPPER_ROWS,
-  TANGRAM_UPPER_ROWS_PER_TIER, TILE_SIZE, TILE_GUTTER,
+  tangramRowCount, TANGRAM_UPPER_ROWS_PER_TIER, TILE_SIZE, TILE_GUTTER,
 } from './types';
 import type { SpeciesId, ViewSelection } from './types';
 
@@ -180,13 +180,15 @@ export function selectCutoutRow(view: ViewSelection, dir: THREE.Vector3, distanc
   return distance < CUTOUT_NEAR - CUTOUT_VIEW_EPSILON ? CUTOUT_FALLBACK : cutoutRowAt(view.gridU * 2, view.gridV * 2, distance);
 }
 
-export function selectTangramRow(dir: readonly [number, number, number], distanceR: number):
-  { rowIndex: number; tier: 0 | 1; isHorizon: boolean; legacyRowIndex: number } {
-  const tier = distanceR < CUTOUT_FAR - CUTOUT_VIEW_EPSILON ? 1 : 0;
+export function selectTangramRow(dir: readonly [number, number, number], distanceR: number, nearSplitR?: number):
+  { rowIndex: number; tier: 0 | 1 | 2; isHorizon: boolean; legacyRowIndex: number } {
+  const near = distanceR < CUTOUT_FAR - CUTOUT_VIEW_EPSILON;
   const [dx, dy, dz] = dir;
   const y = Math.fround(dy);
   const isHorizon = y < 0;
-  let rowIndex = TANGRAM_TOTAL_ROWS;
+  const tier = near && !isHorizon && nearSplitR !== undefined &&
+    Math.fround(1 / Math.fround(distanceR)) > Math.fround(1 / nearSplitR) ? 2 : near ? 1 : 0;
+  let rowIndex = tangramRowCount(nearSplitR);
   if (dir.every(Number.isFinite) && (dx || dy || dz) && distanceR >= CUTOUT_NEAR - CUTOUT_VIEW_EPSILON) {
     // Keep both upper tiers before the horizon tiers, as in the legacy payload.
     if (isHorizon) {
@@ -200,15 +202,16 @@ export function selectTangramRow(dir: readonly [number, number, number], distanc
       }
     } else {
       const uv = dirToOctUV(new THREE.Vector3(dx, Math.max(0, dy), dz));
-      rowIndex = tier * TANGRAM_UPPER_ROWS_PER_TIER
+      rowIndex = (tier === 2 ? TANGRAM_TOTAL_ROWS : tier * TANGRAM_UPPER_ROWS_PER_TIER)
         + subgridTriangleAt(uv.x * CUTOUT_CELLS, uv.y * CUTOUT_CELLS, CUTOUT_CELLS);
     }
   }
-  return { rowIndex, tier, isHorizon, legacyRowIndex: legacyCutoutRowForTangram(rowIndex) };
+  return { rowIndex, tier, isHorizon, legacyRowIndex: legacyCutoutRowForTangram(rowIndex, nearSplitR) };
 }
 
-export function legacyCutoutRowForTangram(rowIndex: number): number {
-  if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= TANGRAM_TOTAL_ROWS) return CUTOUT_FALLBACK;
+export function legacyCutoutRowForTangram(rowIndex: number, nearSplitR?: number): number {
+  if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= tangramRowCount(nearSplitR)) return CUTOUT_FALLBACK;
+  if (rowIndex >= TANGRAM_TOTAL_ROWS) rowIndex += TANGRAM_UPPER_ROWS_PER_TIER - TANGRAM_TOTAL_ROWS;
   if (rowIndex >= TANGRAM_UPPER_ROWS) {
     return CUTOUT_UPPER_ROWS + ((rowIndex - TANGRAM_UPPER_ROWS) >> 1);
   }
@@ -220,8 +223,8 @@ export function legacyCutoutRowForTangram(rowIndex: number): number {
   return tier * CUTOUT_TRI_COUNT + 2 * ((y >> 1) * LEGACY_CUTOUT_CELLS + (x >> 1)) + upper;
 }
 
-export function isHemiBasisTangramRow(rowIndex: number): boolean {
-  return isHemiBasisRow(legacyCutoutRowForTangram(rowIndex));
+export function isHemiBasisTangramRow(rowIndex: number, nearSplitR?: number): boolean {
+  return isHemiBasisRow(legacyCutoutRowForTangram(rowIndex, nearSplitR));
 }
 
 export function horizonRowSegment(row: number) {
@@ -253,7 +256,9 @@ function upperRowView(sub: number, cells: number) {
   return { vertices, ...selectViewTriangle(direction) };
 }
 
-export function tangramRowView(rowIndex: number): ReturnType<typeof cutoutRowView> {
+export function tangramRowView(rowIndex: number, nearSplitR?: number): ReturnType<typeof cutoutRowView> {
+  if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= tangramRowCount(nearSplitR)) throw RangeError('Outside Tangram LUT');
+  if (rowIndex >= TANGRAM_TOTAL_ROWS) rowIndex -= TANGRAM_TOTAL_ROWS;
   if (rowIndex < TANGRAM_UPPER_ROWS) return upperRowView(rowIndex % TANGRAM_UPPER_ROWS_PER_TIER, CUTOUT_CELLS);
   const { start, end } = tangramHorizonRowSegment(rowIndex);
   const { x: u, y: v } = start.lerp(end, 0.5);

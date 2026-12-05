@@ -102,9 +102,9 @@ export function disposeAsset(asset: Awaited<ReturnType<typeof buildTreeAsset>>) 
   });
 }
 
-export function selectionCases() {
+export function selectionCases(nearSplitR?: number) {
   const cases: { name: string; dir: THREE.Vector3; distance: number; expectedRow?: number }[] = [];
-  for (const distance of [2.349, 2.35, 2.351, 5.999, 6, 6.001]) {
+  for (const distance of [2.349, 2.35, 2.351, ...(nearSplitR ? [nearSplitR - 0.001, nearSplitR, nearSplitR + 0.001] : []), 5.999, 6, 6.001]) {
     for (const elevation of [18, 0, -1e-5, -11.85, 85]) cases.push({ name: 'distance and signed horizon', dir: direction(37, elevation), distance });
   }
   for (const distance of [4, 8]) {
@@ -135,7 +135,7 @@ export function selectionCases() {
     cases.push({ name: 'pole row', dir: rowDirection(row), distance: row < TANGRAM_UPPER_ROWS / 2 ? 8 : 4, expectedRow: row });
   }
   for (const distance of [4, 8]) cases.push({ name: 'exact pole', dir: new THREE.Vector3(0, 1, 0), distance });
-  cases.push({ name: 'frozen Broadleaf row', dir: new THREE.Vector3(...frozenPose.dir), distance: 1 / frozenPose.invDist, expectedRow: frozenPose.row });
+  cases.push({ name: 'frozen Broadleaf row', dir: new THREE.Vector3(...frozenPose.dir), distance: 1 / frozenPose.invDist, expectedRow: nearSplitR && 1 / frozenPose.invDist < nearSplitR ? 4186 : frozenPose.row });
   return cases;
 }
 
@@ -150,12 +150,12 @@ async function horizonCheck() {
   const identity = rendererIdentity(renderer);
   const failures: object[] = [];
   const timings = [];
-  const requiredCases = selectionCases();
   let testedPairs = 0, poleCasesPerSpecies = 0, inactiveSlots = 0;
   let minAngle = Infinity, maxUvError = 0;
   try {
     for (const species of ['broadleaf', 'conifer', 'windswept'] as const) {
       const asset = await buildTreeAsset(renderer, species);
+      const requiredCases = selectionCases(asset.nearSplitR);
       const eye = new THREE.Vector3();
       const uniforms = createImpostorUniforms(asset, eye, false);
       const guard = { value: 0 };
@@ -168,19 +168,19 @@ async function horizonCheck() {
       function check(pose: typeof requiredCases[number], mode: typeof modes[number], cardGuard: number) {
         eye.copy(pose.dir).multiplyScalar(pose.distance * asset.radius);
         const upload = eye.clone().set(Math.fround(eye.x), Math.fround(eye.y), Math.fround(eye.z));
-        const { rowIndex } = selectTangramRow(upload.toArray(), upload.length() / asset.radius);
+        const { rowIndex } = selectTangramRow(upload.toArray(), upload.length() / asset.radius, asset.nearSplitR);
         const view = selectViewTriangle(upload, CUTOUT_SUBDIV);
         const row = asset.tangramRows[rowIndex] ?? invalid;
         const effective = effectiveTangram(row, rowIndex, { ...mode, cardGuard, validAsset: asset.tangramAssetValid,
-          inDomain: rowIndex < TANGRAM_TOTAL_ROWS });
-        if (rowIndex < TANGRAM_TOTAL_ROWS && mode.blend && mode.parallax && cardGuard <= MAX_CERTIFIED_CARD_GUARD
+          rowCount: asset.tangramRows.length, inDomain: rowIndex < asset.tangramRows.length });
+        if (rowIndex < asset.tangramRows.length && mode.blend && mode.parallax && cardGuard <= MAX_CERTIFIED_CARD_GUARD
           && effective.useCardFallback) throw Error(`${species} row ${rowIndex} failed the valid-certificate probe`);
         uniforms.uBlend.value = mode.blend;
         uniforms.uParallax.value = mode.parallax;
         guard.value = cardGuard;
         const vertices = probe.read(camera);
         const selection = probe.read(camera, true)[0];
-        const expected = [Number(!effective.useCardFallback && isHemiBasisTangramRow(rowIndex)),
+        const expected = [Number(!effective.useCardFallback && isHemiBasisTangramRow(rowIndex, asset.nearSplitR)),
           view.triIndex, view.gridU - view.cellX, view.gridV - view.cellY];
         function fail(reason: string, context: object) {
           if (failures.length < 50) failures.push({ species, case: pose.name, dir: pose.dir.toArray(), distance: pose.distance,
@@ -220,7 +220,7 @@ async function horizonCheck() {
           for (const mode of modes) for (const cardGuard of [0.012, MAX_CERTIFIED_CARD_GUARD, overLimitGuard]) check(pose, mode, cardGuard);
         }
         poleCasesPerSpecies = poleCases;
-        timings.push({ species, poleCases, tangramRows: asset.tangramRows.length, legacyRows: asset.cutoutRows.length - 1,
+        timings.push({ species, nearSplitR: asset.nearSplitR, poleCases, tangramRows: asset.tangramRows.length, legacyRows: asset.cutoutRows.length - 1,
           validTangramRows: asset.tangramRows.filter(row => row.valid).length,
           validLegacyRows: asset.cutoutRows.slice(0, LEGACY_TOTAL_ROWS).filter(row => row.valid).length,
           minBakedAngle: Math.min(...asset.tangramRows.filter(row => row.valid).map(row => row.minAngleDeg)),

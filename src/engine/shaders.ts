@@ -5,7 +5,7 @@ import {
   LEGACY_CUTOUT_CELLS, MAX_CERTIFIED_CARD_GUARD, MAX_PARALLAX_SHIFT, STAR_RADIUS_UV, STAR_RAYS, STRIPS_ROWS,
   TANGRAM_BAND_MAX, TANGRAM_BAND_MIN, TANGRAM_FAR_MAX, TANGRAM_FAR_MIN,
   TANGRAM_COORD_MIN, TANGRAM_COORD_STEP, TANGRAM_HORIZON_ROWS_PER_TIER, TANGRAM_TOTAL_ROWS,
-  TANGRAM_TEX_HEIGHT, TANGRAM_TEX_ROWS_PER_SCANLINE, TANGRAM_UPPER_ROWS, TANGRAM_UPPER_ROWS_PER_TIER,
+  TANGRAM_TEX_ROWS_PER_SCANLINE, TANGRAM_UPPER_ROWS, TANGRAM_UPPER_ROWS_PER_TIER,
   TILE_GUTTER, TILE_SIZE, type SingleMethodId, type ThemeId, type TreeAsset,
 } from '../core/types';
 import { LEGACY_FAR_OFFSET, LEGACY_STAR_OFFSET, LEGACY_STRIPS_OFFSET, tangramGuardMasks } from '../core/cutout-layout';
@@ -157,6 +157,8 @@ uniform highp usampler2D uCutoutLut;
 #ifdef TANGRAM
   uniform highp usampler2D uTangramLut;
   uniform bool uTangramValid;
+  uniform int uTangramRowCount;
+  uniform float uNearSplitInvDist;
   uniform bool uBlend;
   uniform bool uParallax;
   uniform bool uIsShadow;
@@ -294,7 +296,7 @@ vec2 tangramVertex(uint packedVertex) {
 
 vec2 tangramUV(int row, float guard, out int activeCount) {
   activeCount = 2;
-  if (!uBlend || !uParallax || !uTangramValid || uIsShadow || row >= ${TANGRAM_TOTAL_ROWS}
+  if (!uBlend || !uParallax || !uTangramValid || uIsShadow || row >= uTangramRowCount
     || !(guard <= ${MAX_CERTIFIED_CARD_GUARD})) return fallbackUV();
   int triangle = int(aTriCorner.x);
   uvec4 data = texelFetch(uTangramLut, ivec2(6 * (row & ${TANGRAM_TEX_ROWS_PER_SCANLINE - 1}) + triangle, row >> 7), 0);
@@ -521,14 +523,18 @@ void main() {
           fallback = fallback || hSum <= 1e-8 || localView.y / distanceToTree < ${CUTOUT_MIN_SIN - CUTOUT_VIEW_EPSILON};
           row = 2 * upperRowsPerTier + (near ? horizonRowsPerTier : 0) + edge * cells + seg;
         } else if (near) {
-          row += upperRowsPerTier;
+          #ifdef TANGRAM
+            row += (uNearSplitInvDist > 0.0 && 1.0 / distanceR > uNearSplitInvDist) ? ${TANGRAM_TOTAL_ROWS} : upperRowsPerTier;
+          #else
+            row += upperRowsPerTier;
+          #endif
         }
       #endif
     #endif
     float guard = 0.0;
     #if defined(DEPTH_PASS)
       #ifdef TANGRAM
-        row = ${TANGRAM_TOTAL_ROWS};
+        row = uTangramRowCount;
       #endif
     #elif defined(SCENE_CARD_GUARD) && defined(USE_INSTANCING)
       guard = aCardGuard;
@@ -539,13 +545,14 @@ void main() {
     #endif
     #ifdef TANGRAM
       #ifndef SCENE_TANGRAM_ROW
-        if (fallback) row = ${TANGRAM_TOTAL_ROWS};
+        if (fallback) row = uTangramRowCount;
       #endif
-      int child = row % ${TANGRAM_UPPER_ROWS_PER_TIER};
+      bool appended = row >= ${TANGRAM_TOTAL_ROWS} && row < uTangramRowCount;
+      int child = (appended ? row - ${TANGRAM_TOTAL_ROWS} : row) % ${TANGRAM_UPPER_ROWS_PER_TIER};
       ivec2 childCell = ivec2((child >> 1) % cells, (child >> 1) / cells);
       ivec2 part = childCell & ivec2(1);
       bool parentUpper = part.x == part.y ? (child & 1) != 0 : part.x < part.y;
-      bool pole = row < ${TANGRAM_UPPER_ROWS} && isHemiBasisSubTri(childCell >> 1, parentUpper);
+      bool pole = (row < ${TANGRAM_UPPER_ROWS} || appended) && isHemiBasisSubTri(childCell >> 1, parentUpper);
       int activeCount;
       uv = tangramUV(row, guard, activeCount);
       if (activeCount > 2 && pole) viewBasis(viewDir, right, up);
@@ -749,7 +756,8 @@ export function prepareTangramLut(asset: TreeAsset) {
   const texture = asset.tangramLut;
   if (!texture || texture.type === THREE.UnsignedShortType) return texture;
   const width = 6 * TANGRAM_TEX_ROWS_PER_SCANLINE;
-  const data = new Uint16Array(width * TANGRAM_TEX_HEIGHT * 4);
+  const height = Math.ceil(asset.tangramRows.length / TANGRAM_TEX_ROWS_PER_SCANLINE);
+  const data = new Uint16Array(width * height * 4);
   for (const [rowIndex, row] of asset.tangramRows.entries()) {
     const masks = tangramGuardMasks(row);
     const vertices = row.vertices.map(([x, y]) =>
@@ -767,7 +775,7 @@ export function prepareTangramLut(asset: TreeAsset) {
     }
   }
   // The certified payload stays compact on disk. A draw fetches three UVs and the guard flags together.
-  texture.image = { data, width, height: TANGRAM_TEX_HEIGHT };
+  texture.image = { data, width, height };
   texture.type = THREE.UnsignedShortType;
   texture.internalFormat = 'RGBA16UI';
   texture.needsUpdate = true;
@@ -782,6 +790,8 @@ export function createImpostorUniforms(asset: TreeAsset, viewPosition: THREE.Vec
     uTreeRadius: { value: asset.radius },
     uCutoutLut: { value: asset.cutoutLut },
     uTangramLut: { value: prepareTangramLut(asset) },
+    uTangramRowCount: { value: asset.tangramRows.length },
+    uNearSplitInvDist: { value: asset.nearSplitR ? 1 / asset.nearSplitR : 0 },
     uTangramValid: { value: asset.tangramAssetValid },
     uAlbedoAtlas: { value: asset.albedoAtlas },
     uNormalDepthAtlas: { value: asset.normalDepthAtlas },

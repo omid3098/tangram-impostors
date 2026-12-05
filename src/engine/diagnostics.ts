@@ -326,7 +326,7 @@ export function createDiagnostics(canvases: DiagnosticCanvases) {
       const upright = uprightCardBasis(n);
       const method = state.singleMethod;
       let triangles = method === 'mesh' ? [] : method === 'tangram' ? tangram : asset.cutoutRows[row].shapes[method].flatMap(toTriangles);
-      const pole = method === 'tangram' ? !effective.useCardFallback && isHemiBasisTangramRow(effective.rowIndex)
+      const pole = method === 'tangram' ? !effective.useCardFallback && isHemiBasisTangramRow(effective.rowIndex, asset.nearSplitR)
         : method !== 'card' && asset.cutoutRows[row].valid && isHemiBasisRow(row);
       if (triangles.length && pole) {
         const { right, up } = hemiOctaBasis(n);

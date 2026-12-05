@@ -1,5 +1,5 @@
 import { Vector3 } from 'three';
-import { bakedCutouts } from '../src/core/baked-cutouts';
+import { decodeLegacyLut } from '../src/core/cutouts';
 import { CARD_SHAPE, decodeGuardedTriangle, decodeLegacyShapes, decodeShapes, decodeTangramRow, effectiveTangram, FALLBACK_SHAPES } from '../src/core/cutout-layout';
 import {
   geometryCardBasisForRow, hemiOctaBasis, horizonRowSegment, isHemiBasisRow, isHemiBasisTangramRow, octUVToDir,
@@ -9,7 +9,7 @@ import {
   A2C_ALPHA_MIN, ALPHA_CUTOFF, ATLAS_CELLS, ATLAS_SIZE, CUTOUT_CELLS, CUTOUT_FALLBACK, CUTOUT_FAR,
   CUTOUT_HORIZON_TIER_ROWS, CUTOUT_LUT_WIDTH, CUTOUT_MIN_SIN, CUTOUT_NEAR, CUTOUT_SUBDIV, CUTOUT_UPPER_ROWS, LEGACY_LUT_WIDTH, LEGACY_TOTAL_ROWS,
   MAX_PARALLAX_SHIFT, TANGRAM_BYTES_PER_ROW, TANGRAM_HORIZON_ROWS_PER_TIER, TANGRAM_TOTAL_ROWS,
-  TANGRAM_UPPER_ROWS, TILE_GUTTER, TILE_SIZE, type CutoutPoint, type CutoutPolygon, type SpeciesId,
+  TANGRAM_UPPER_ROWS, TILE_GUTTER, TILE_SIZE, tangramRowCount, type BakedSpeciesCutouts, type CutoutPoint, type CutoutPolygon, type SpeciesId,
 } from '../src/core/types';
 
 export const frozenPose = {
@@ -74,7 +74,7 @@ function rasterize(polygons: CutoutPolygon[]) {
   return mask;
 }
 
-function poses(quick: boolean, species: SpeciesId, legacy = false) {
+function poses(quick: boolean, species: SpeciesId, legacy = false, nearSplitR?: number) {
   const result = [];
   if (species === 'broadleaf') result.push({ name: 'frozen row 2394', dir: new Vector3(...frozenPose.dir), distance: 1 / frozenPose.invDist });
   for (const [name, dir, distance] of [
@@ -83,7 +83,7 @@ function poses(quick: boolean, species: SpeciesId, legacy = false) {
     ['lower horizon', direction(15, -11.75), 2.35], ['saturated shift', direction(33, 2), 0.3],
     ['near grazing', direction(137, -11.75), 2.35], ['texel/view boundary', octUVToDir(17 / 28, 12 / 28), 4],
   ] as const) result.push({ name, dir, distance });
-  for (const seam of [CUTOUT_NEAR, CUTOUT_FAR]) for (const delta of [-1e-6, 0, 1e-6]) {
+  for (const seam of [CUTOUT_NEAR, ...(nearSplitR ? [nearSplitR] : []), CUTOUT_FAR]) for (const delta of [-1e-6, 0, 1e-6]) {
     result.push({ name: 'distance seam', dir: direction(35, 18), distance: seam + delta });
   }
   if (quick) return result;
@@ -147,12 +147,12 @@ function frameCoverage(dir: Vector3, distance: number, tiles: Tiles, subdiv: 2 |
   return { view, forward, upright, saturatedSamples, coverage: [shiftedBlend, shiftedNearest, blend, nearest] };
 }
 
-export function denseTangramHoldout(species: SpeciesId, albedo: Uint8Array, depth: Uint8Array, { quick = false, injectClip = false } = {}) {
-  const baked = bakedCutouts[species];
+export async function denseTangramHoldout(species: SpeciesId, albedo: Uint8Array, depth: Uint8Array, { quick = false, injectClip = false }, baked: BakedSpeciesCutouts) {
+  const rowCount = tangramRowCount(baked.nearSplitR);
   const decode = (base64: string) => Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-  const tangramBytes = decode(baked.tangramV3Base64 ?? ''), legacyBytes = decode(baked.lut);
+  const tangramBytes = decode(baked.tangramV3Base64 ?? ''), legacyBytes = await decodeLegacyLut(baked);
   const legacyStride = legacyBytes.length / LEGACY_TOTAL_ROWS;
-  if (tangramBytes.length !== TANGRAM_TOTAL_ROWS * TANGRAM_BYTES_PER_ROW
+  if (tangramBytes.length !== rowCount * TANGRAM_BYTES_PER_ROW
     || ![LEGACY_LUT_WIDTH * 4, CUTOUT_LUT_WIDTH * 4].includes(legacyStride)) throw Error('Unexpected holdout LUT size');
   const tiles = atlasTiles(albedo, depth);
   const counts = { species, testedViews: 0, certifiedViews: 0, modeFallbackViews: 0, domainFallbackViews: 0,
@@ -160,9 +160,9 @@ export function denseTangramHoldout(species: SpeciesId, albedo: Uint8Array, dept
     tangram6CutoffPx: 0, card2CutoffPx: 0, tangramFar1CutoffPx: 0, star16CutoffPx: 0, strips16CutoffPx: 0 };
   const fullCard = rasterize(CARD_SHAPE);
   const examples = [];
-  for (const { name, dir, distance } of poses(quick, species)) {
-    const { rowIndex } = selectTangramRow(dir.toArray(), distance);
-    const inDomain = rowIndex < TANGRAM_TOTAL_ROWS;
+  for (const { name, dir, distance } of poses(quick, species, false, baked.nearSplitR)) {
+    const { rowIndex } = selectTangramRow(dir.toArray(), distance, baked.nearSplitR);
+    const inDomain = rowIndex < rowCount;
     const row = decodeTangramRow(tangramBytes, inDomain ? rowIndex : 0);
     const v3 = frameCoverage(dir, distance, tiles, CUTOUT_SUBDIV);
     const legacyView = selectViewTriangle(dir);
@@ -182,10 +182,10 @@ export function denseTangramHoldout(species: SpeciesId, albedo: Uint8Array, dept
     const shapes = legacyRow === CUTOUT_FALLBACK ? FALLBACK_SHAPES : decodeLegacy(legacy, legacyPole);
     const legacyMasks = methods.map(method => rasterize(
       legacyPole ? project(shapes[method], geometryCardBasisForRow(legacyRow, old.forward)) : shapes[method]));
-    if (name === 'frozen row 2394' && rowIndex !== frozenPose.row) throw Error(`Frozen row changed to ${rowIndex}`);
+    if (name === 'frozen row 2394' && rowIndex !== (baked.nearSplitR && distance < baked.nearSplitR ? 4186 : frozenPose.row)) throw Error(`Frozen row changed to ${rowIndex}`);
     const before = counts.tangram6CutoffPx;
     for (const [index, mode] of modes.entries()) {
-      const state = effectiveTangram(row, rowIndex, { ...mode, validAsset: true, inDomain, cardGuard: 0 });
+      const state = effectiveTangram(row, rowIndex, { ...mode, validAsset: true, inDomain, rowCount, cardGuard: 0 });
       const expectedFallback = index !== 0 || !inDomain;
       if (state.useCardFallback !== expectedFallback) throw Error(`${species} ${name} row ${rowIndex}: ${state.reason}`);
       let mask = fullCard;
@@ -194,7 +194,7 @@ export function denseTangramHoldout(species: SpeciesId, albedo: Uint8Array, dept
         counts.certifiedSaturatedSamples += v3.saturatedSamples;
         let triangles: CutoutPolygon[] = Array.from({ length: state.activeTriangles }, (_, i) => decodeGuardedTriangle(row, i, 1)!);
         if (injectClip && name === 'frozen row 2394') triangles = triangles.map(tri => tri.map(([u, v]) => [u + 1, v]));
-        if (isHemiBasisTangramRow(rowIndex)) triangles = project(triangles, hemiOctaBasis(v3.forward));
+        if (isHemiBasisTangramRow(rowIndex, baked.nearSplitR)) triangles = project(triangles, hemiOctaBasis(v3.forward));
         mask = rasterize(triangles);
       } else if (index !== 0) counts.modeFallbackViews++;
       else counts.domainFallbackViews++;

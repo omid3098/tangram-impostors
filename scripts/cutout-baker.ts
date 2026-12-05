@@ -10,7 +10,7 @@ import {
 import { fitTangram as fitAdaptive, orientation, verifyExactBoxUnionCoverage, type ClosedBox, type FitWitness } from './adaptive-fit';
 import { isHemiBasisTangramRow, selectTangramRow, tangramHorizonRowSegment, tangramRowView, selectViewTriangle } from '../src/core/octahedral';
 import { decodeGuardedTriangle, decodeLegacyShapes, triangleMinAngleDeg, validateTangramRowBytes, validateAtlasCertificate, FINE_ALPHA_CAPS } from '../src/core/cutout-layout';
-import { LEGACY_CUTOUT_CELLS, TANGRAM_UPPER_ROWS, TANGRAM_UPPER_ROWS_PER_TIER } from '../src/core/types';
+import { LEGACY_CUTOUT_CELLS, TANGRAM_TOTAL_ROWS, TANGRAM_UPPER_ROWS, TANGRAM_UPPER_ROWS_PER_TIER } from '../src/core/types';
 import { selectFineBlocks } from './cutout-reference-depth';
 import { createProceduralTree } from '../src/core/trees';
 import { referenceDepth } from './cutout-reference-depth';
@@ -178,7 +178,7 @@ function weightRegion(weights: Weights[]) {
 }
 
 type AngularDomain = { upper?: Weights[]; t0?: number; t1?: number; sin?: Range };
-function viewDomain(row: number, frames: Basis[], domain?: AngularDomain): Pose {
+function viewDomain(row: number, frames: Basis[], domain?: AngularDomain, limits?: Range): Pose {
   const view = domain ? tangramRowView(row) : cutoutRowView(row);
   const isPole = domain ? isHemiBasisTangramRow(row) : isHemiBasisRow(row);
   const cells = domain ? CUTOUT_CELLS : LEGACY_CUTOUT_CELLS;
@@ -195,7 +195,8 @@ function viewDomain(row: number, frames: Basis[], domain?: AngularDomain): Pose 
     return [1 - wb - wc, wb, wc] as Weights;
   };
   const rounding = 2 * CUTOUT_VIEW_EPSILON;
-  const maxInverseDistance = 1 / (((near ? CUTOUT_NEAR : CUTOUT_FAR) - rounding) * radiusInCard);
+  const [minR, maxR] = limits ?? (near ? [CUTOUT_NEAR, CUTOUT_FAR] : [CUTOUT_FAR, Infinity]);
+  const eye: Range = [1 / ((maxR + rounding) * radiusInCard), 1 / ((minR - rounding) * radiusInCard)];
   function make(vertices: Weights[], level: number): Pose {
     const points = vertices.map(weights => {
       const p = corners.reduce((sum, corner, i) => sum.addScaledVector(corner, weights[i]), new THREE.Vector3());
@@ -270,9 +271,7 @@ function viewDomain(row: number, frames: Basis[], domain?: AngularDomain): Pose 
       w.reduce((sum, v, i) => sum + v * rootWeights[i][j], 0)) as Weights);
     const pose: Pose = {
       ...weightRegion(weights),
-      frames: frames.map(projection), eye: [
-        !near ? 0 : 1 / ((CUTOUT_FAR + rounding) * radiusInCard), maxInverseDistance,
-      ], clips, children: [],
+      frames: frames.map(projection), eye, clips, children: [],
     };
     if (level > 0) {
       const mid = (a: Weights, b: Weights): Weights => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
@@ -1540,7 +1539,7 @@ function warpedPatch(f: ProofFrame, x: number, y: number, ax: number, bx: number
   return f.cache.alpha[slot];
 }
 
-function angularCover(row: number, n: number, bases: Basis[]) {
+function angularCover(row: number, n: number, bases: Basis[], limits?: Range) {
   const poses: Pose[] = [];
   if (row >= TANGRAM_UPPER_ROWS) {
     const minSin = CUTOUT_MIN_SIN - 2 * CUTOUT_VIEW_EPSILON;
@@ -1549,8 +1548,8 @@ function angularCover(row: number, n: number, bases: Basis[]) {
   } else {
     const w = (i: number, j: number): Weights => [1 - (i + j) / n, i / n, j / n];
     for (let i = 0; i < n; i++) for (let j = 0; j < n - i; j++) {
-      poses.push(viewDomain(row, bases, { upper: [w(i, j), w(i + 1, j), w(i, j + 1)] }));
-      if (i + j + 1 < n) poses.push(viewDomain(row, bases, { upper: [w(i + 1, j), w(i + 1, j + 1), w(i, j + 1)] }));
+      poses.push(viewDomain(row, bases, { upper: [w(i, j), w(i + 1, j), w(i, j + 1)] }, limits));
+      if (i + j + 1 < n) poses.push(viewDomain(row, bases, { upper: [w(i + 1, j), w(i + 1, j + 1), w(i, j + 1)] }, limits));
     }
   }
   return poses;
@@ -1559,9 +1558,9 @@ function angularCover(row: number, n: number, bases: Basis[]) {
 
 const frozenDirection = new THREE.Vector3(0.42214978036841666, 0.7328310297614472, 0.5336180701153911);
 const frozenInverse = 0.3285331926342575;
-function representative(row: number) {
+function representative(row: number, limits?: Range) {
   const view = tangramRowView(row);
-  const inverse = row < TANGRAM_UPPER_ROWS_PER_TIER || (row >= TANGRAM_UPPER_ROWS && !tangramHorizonRowSegment(row).near)
+  const inverse = limits ? 0.5 * (1 / limits[0] + 1 / limits[1]) : row < TANGRAM_UPPER_ROWS_PER_TIER || (row >= TANGRAM_UPPER_ROWS && !tangramHorizonRowSegment(row).near)
     ? 0.5 / CUTOUT_FAR : 0.5 * (1 / CUTOUT_FAR + 1 / CUTOUT_NEAR);
   if (row < TANGRAM_UPPER_ROWS) return { dir: octUVToDir(view.gridU / ATLAS_CELLS, view.gridV / ATLAS_CELLS), inverse };
   const { start, end } = tangramHorizonRowSegment(row), uv = start.lerp(end, 0.5);
@@ -1570,10 +1569,10 @@ function representative(row: number) {
   return { dir, inverse };
 }
 
-function physicalSamples(row: number, dir: THREE.Vector3, inverse: number, alpha: Uint8Array, depth: Uint8Array, size: number) {
+function physicalSamples(row: number, dir: THREE.Vector3, inverse: number, alpha: Uint8Array, depth: Uint8Array, size: number, nearSplitR?: number) {
   const k = inverse / radiusInCard, view = selectViewTriangle(dir, 4);
   const signed = dir.clone().normalize(), forward = dir.clone().setY(Math.max(0, dir.y)).normalize();
-  const upright = uprightCardBasis(forward), basis = isHemiBasisTangramRow(row) ? hemiOctaBasis(forward) : upright;
+  const upright = uprightCardBasis(forward), basis = isHemiBasisTangramRow(row, nearSplitR) ? hemiOctaBasis(forward) : upright;
   const samples = new Float32Array(size ** 2);
   const read = (data: Uint8Array, tile: number, s: number, t: number) => {
     const x = texel(s), y = texel(t), ix = Math.floor(x), iy = Math.floor(y), dx = x - ix, dy = y - iy;
@@ -1607,12 +1606,12 @@ function physicalSamples(row: number, dir: THREE.Vector3, inverse: number, alpha
   return witnesses;
 }
 
-function continuousSupport(row: number, fr: ProofFrame[], witnesses: FitWitness[], atlas?: ContinuousAtlas, fineSteps = 6) {
+function continuousSupport(row: number, fr: ProofFrame[], witnesses: FitWitness[], atlas?: ContinuousAtlas, fineSteps = 6, limits?: Range) {
   const bases = tangramRowView(row).frameIndices.map(i => frameBases[i]);
-  const root = angularCover(row, 1, bases)[0], coarse = angularCover(row, 2, bases);
+  const root = angularCover(row, 1, bases, limits)[0], coarse = angularCover(row, 2, bases, limits);
   let fine: Pose[][] | undefined;
   function fineChildren() {
-    const groups: Pose[][] = [[], [], [], []], poses = angularCover(row, fineSteps, bases);
+    const groups: Pose[][] = [[], [], [], []], poses = angularCover(row, fineSteps, bases, limits);
     if (row >= TANGRAM_UPPER_ROWS) {
       poses.forEach((p, i) => groups[2 * Number(i >= fineSteps**2/2) + Number(i % fineSteps >= fineSteps/2)].push(p));
     } else {
@@ -1749,41 +1748,48 @@ function continuousSupport(row: number, fr: ProofFrame[], witnesses: FitWitness[
   return boxes;
 }
 
-export const benchmarkViews = [5, 12, 22, 34, 48, 62, 74, 85].flatMap((el, i) => Array.from({ length: 8 }, (_, j) => {
+export const lockedViews = (nearSplitR?: number) => [5, 12, 22, 34, 48, 62, 74, 85].flatMap((el, i) => Array.from({ length: 8 }, (_, j) => {
   const a = (j * 45 + 13.7 + 7.3 * i) * Math.PI / 180, e = el * Math.PI / 180;
   const dir: [number, number, number] = [Math.sin(a) * Math.cos(e), Math.sin(e), Math.cos(a) * Math.cos(e)];
   const distance = [2.78, 4.25, 7.35, 13][(j + i) % 4];
-  return { ...selectTangramRow(dir, distance), el, dir, inverse: 1 / distance };
+  return { ...selectTangramRow(dir, distance, nearSplitR), el, dir, inverse: 1 / distance };
 }));
+
+export const benchmarkViews = lockedViews();
 
 function coversSample(triangles: Point[][], x: number, y: number) {
   // Both triangles must agree on the side of a nearly collinear shared edge.
   return triangles.some(t => t.every((p, i) => orientation(p, t[(i + 1) % 3], x, y) >= 0));
 }
 
-export function replayFrozen(bytes: Uint8Array, alpha: Uint8Array, depth: Uint8Array, clippedControl = false) {
+export function replayFrozen(bytes: Uint8Array, alpha: Uint8Array, depth: Uint8Array, clippedControl = false, inverse = frozenInverse) {
   const mesh = validateTangramRowBytes(bytes, 0).row;
   if (!mesh || selectTangramRow(frozenDirection.toArray(), 1 / frozenInverse).rowIndex !== 2394) throw Error('Frozen row/mesh mismatch');
-  const samples = physicalSamples(2394, frozenDirection, frozenInverse, alpha, depth, 256);
+  const samples = physicalSamples(2394, frozenDirection, inverse, alpha, depth, 256);
   const triangles = mesh.triangles.map(tri => tri.map(i => mesh.vertices[i]));
   const misses = samples.filter(w => !coversSample(triangles, w.x + (clippedControl ? 0.5 : 0), w.y)).length;
   if (!samples.length || misses) throw Error('Frozen row 2394: ' + misses + ' of ' + samples.length + ' missed');
   return samples.length;
 }
 
-export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId) {
+export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId, nearSplitR?: number) {
   const cache = warpCache();
   const frames: ProofFrame[] = [];
-  function bake(row: number) {
-    const { dir, inverse } = representative(row);
-    if (selectTangramRow(dir.toArray(), 1 / inverse).rowIndex !== row) throw Error('Wrong representative for row ' + row);
+  function bake(index: number) {
+    // All upper tiers use the same angular cells. Narrow only their distance interval.
+    const appended = index >= TANGRAM_TOTAL_ROWS;
+    const row = appended ? index - TANGRAM_TOTAL_ROWS + TANGRAM_UPPER_ROWS_PER_TIER : index;
+    const limits: Range | undefined = nearSplitR !== undefined && row >= TANGRAM_UPPER_ROWS_PER_TIER && row < TANGRAM_UPPER_ROWS
+      ? (appended ? [CUTOUT_NEAR, nearSplitR] : [nearSplitR, CUTOUT_FAR]) : undefined;
+    const { dir, inverse } = representative(row, limits);
+    if (selectTangramRow(dir.toArray(), 1 / inverse, nearSplitR).rowIndex !== index) throw Error('Wrong representative for row ' + row);
     const start = performance.now(), witnessSize = 96;
     const witnesses = physicalSamples(row, dir, inverse, atlas.albedoBytes, atlas.normalDepthBytes, witnessSize);
     const fr = tangramRowView(row).frameIndices.map(i => frames[i] ??= proofFrame(atlas, i, cache));
-    const boxes = continuousSupport(row, fr, witnesses, atlas, species === 'broadleaf' ? 8 : 4);
+    const boxes = continuousSupport(row, fr, witnesses, atlas, species === 'broadleaf' ? 8 : 4, limits);
     const proofMs = performance.now() - start;
     const fit = fitAdaptive(boxes, witnesses, { speciesHint: species, minAngleDeg: 18,
-      smallerTriTolerance: dir.y > 0.97 ? 0.008 : 0.003 });
+      smallerTriTolerance: species === 'broadleaf' ? (dir.y > 0.97 ? 0.015 : 0.006) : (dir.y > 0.97 ? 0.008 : 0.003) });
     const mesh = validateTangramRowBytes(fit.bytes, 0).row;
     if (!mesh || !fit.valid || mesh.minAngleDeg < 18 || fit.emptyTriangleCount) throw Error(species + ' invalid fit at row ' + row + ' empty=' + fit.emptyTriangleCount);
     if (mesh.triangles.some((face, i) => face.some((v, j) => v !== fit.triangles[i][j])) ||
@@ -1791,7 +1797,7 @@ export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId) {
     const audit = verifyExactBoxUnionCoverage(mesh.vertices, mesh.triangles, boxes);
     if (!audit.covered || audit.minClearanceUv <= 0) throw Error('Uncovered box at row ' + row);
     let guardAngle = 90, aspect = 0, slope = 0;
-    for (const bin of [0, 1, 16, 64, 192, 384]) for (let i = 0; i < mesh.triCount; i++) {
+    for (let bin = 0; bin <= 384; bin++) for (let i = 0; i < mesh.triCount; i++) {
       const tri = decodeGuardedTriangle(mesh, i, bin)!;
       const m = triangleMetrics(tri), angle = triangleMinAngleDeg(tri);
       if (!(m.twiceArea > 0 && angle >= 18)) throw Error('Invalid guarded triangle at row ' + row);
@@ -1804,11 +1810,11 @@ export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId) {
     const triPoints = mesh.triangles.map(tri => tri.map(i => mesh.vertices[i]));
     if (witnesses.some(w => !coversSample(triPoints, w.x, w.y))) throw Error('Uncovered representative pixel at row ' + row);
     let frozenPixels = 0;
-    if (species === 'broadleaf' && row === 2394) {
+    if (species === 'broadleaf' && index === selectTangramRow(frozenDirection.toArray(), 1 / frozenInverse, nearSplitR).rowIndex) {
       frozenPixels = replayFrozen(fit.bytes, atlas.albedoBytes, atlas.normalDepthBytes);
     }
     return {
-      row, bytes: fit.bytes, triCount: mesh.triCount, area: mesh.nominalArea, support: fit.supportArea,
+      row: index, certifiedMaxY: Math.max(...boxes.map(b => b.y1)), bytes: fit.bytes, triCount: mesh.triCount, area: mesh.nominalArea, support: fit.supportArea,
       witness: witnesses.length / witnessSize ** 2, opaque: witnesses.length, angle: mesh.minAngleDeg, guardAngle, aspect, slope,
       clearance: audit.minClearanceUv, frozenPixels, proofMs, ms: performance.now() - start
     };
@@ -1818,33 +1824,33 @@ export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId) {
 
 
 export { encodeFineAtlasCertificate, decodeFineAtlasCertificate, validateLiveFineAtlasCertificate, decodeTangramTriangles } from '../src/core/cutout-layout';
-export { TANGRAM_TOTAL_ROWS, LEGACY_TOTAL_ROWS, LEGACY_LUT_WIDTH } from '../src/core/types';
+export { tangramRowCount, BROADLEAF_NEAR_SPLIT_R, TANGRAM_TOTAL_ROWS, LEGACY_TOTAL_ROWS, LEGACY_LUT_WIDTH } from '../src/core/types';
 export { legacyCutoutRowForTangram } from '../src/core/octahedral';
 
 
 /** Compare the four methods on identical, physical Card2 sample centers. */
 export function auditLockedViews(species: SpeciesId, atlas: ReturnType<typeof cpuBakeAtlases>,
-  tangram: Uint8Array, legacy: Uint8Array, v2?: Uint8Array) {
+  tangram: Uint8Array, legacy: Uint8Array, v2?: Uint8Array, nearSplitR?: number) {
   const size = 256;
   const coverage = {
     testedViews: 0, totalOpaqueReferencePx: 0, tangram6CutoffPx: 0, tangramFar1CutoffPx: 0,
     star16CutoffPx: 0, strips16CutoffPx: 0
   };
-  const rows = [...benchmarkViews];
+  const rows = lockedViews(nearSplitR);
   if (species === 'broadleaf') rows.push({
-    ...selectTangramRow(frozenDirection.toArray(), 1 / frozenInverse),
+    ...selectTangramRow(frozenDirection.toArray(), 1 / frozenInverse, nearSplitR),
     dir: frozenDirection.toArray(), inverse: frozenInverse, el: NaN
   });
   let v2Empty = 0, v3Empty = 0;
   for (const view of rows) {
     const dir = new THREE.Vector3(...view.dir), upright = uprightCardBasis(dir);
-    const pole = isHemiBasisTangramRow(view.rowIndex), card = pole ? hemiOctaBasis(dir) : upright;
+    const pole = isHemiBasisTangramRow(view.rowIndex, nearSplitR), card = pole ? hemiOctaBasis(dir) : upright;
     const mesh = validateTangramRowBytes(tangram, view.rowIndex).row;
     if (!mesh) throw Error('Invalid audit row ' + view.rowIndex);
     const shapes = decodeLegacyShapes(legacy.subarray(44 * view.legacyRowIndex), pole);
     const tris = mesh.triangles.map(tri => tri.map(i => mesh.vertices[i]));
     const hit = (polys: Polygon[], w: FitWitness) => polys.some(t => t.every((p, i) => cross(p, t[(i + 1) % t.length], [w.x, w.y]) >= -1e-12));
-    const samples = physicalSamples(view.rowIndex, dir, view.inverse, atlas.albedoBytes, atlas.normalDepthBytes, size);
+    const samples = physicalSamples(view.rowIndex, dir, view.inverse, atlas.albedoBytes, atlas.normalDepthBytes, size, nearSplitR);
     coverage.testedViews++; coverage.totalOpaqueReferencePx += samples.length;
     for (const w of samples) {
       coverage.tangram6CutoffPx += Number(!hit(tris, w));

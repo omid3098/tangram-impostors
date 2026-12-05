@@ -157,7 +157,9 @@ function verifyGpu(report) {
 function verifyForest(report) {
   verifyGpu(report);
   assert.deepEqual([...new Set(report.certified.map(item => item.species))].sort(), species);
-  assert.deepEqual(report.certified.filter(item => item.id === 'frozen-row-2394').map(item => item.row), [2394, 2394]);
+  const frozen = report.certified.filter(item => item.id === 'frozen-row-2394');
+  assert.equal(frozen.length, 2);
+  assert(frozen.every(item => item.row === item.expected && [2394, 4186].includes(item.row)));
   for (const result of [...report.certified, ...report.fallback, ...report.controls]) {
     assert(result.samples > 0 && result.missingSamples === 0, JSON.stringify(result));
     assert(result.fallbackActive ? result.activeTriangles === 2 : [3, 4, 5, 6].includes(result.activeTriangles));
@@ -179,8 +181,8 @@ function verifyHorizon(report) {
   assert.deepEqual(report.timings.map(item => item.species), species);
   for (const item of report.timings) {
     assert.equal(item.poleCases, 56);
-    assert.equal(item.tangramRows, 3360);
-    assert.equal(item.validTangramRows, 3360);
+    assert.equal(item.tangramRows, item.nearSplitR === undefined ? 3360 : 4928);
+    assert.equal(item.validTangramRows, item.tangramRows);
     assert.equal(item.legacyRows, 896);
     assert.equal(item.validLegacyRows, 896);
     assert(item.minBakedAngle >= 18, JSON.stringify(item));
@@ -373,7 +375,7 @@ async function inspectLive(views, sheet, parseCount) {
         const diagnosticCount = diagnostics?.checkVisibility() ? parseCount(diagnostics.textContent) : null;
         const waste = dialog?.querySelector('.diag-sheet-item:last-child canvas') ?? document.querySelector('.step-card:last-child canvas');
         const displayedCount = step?.checkVisibility() ? parseCount(step.textContent) : null;
-        rows.push({ species, leftSteps, expected, blend, active: snapshot.activeTriangles, tangram: snapshot.tangramActiveTriangles,
+        rows.push({ species, totalRows: snapshot.lutBytes.tangram / 20, leftSteps, expected, blend, active: snapshot.activeTriangles, tangram: snapshot.tangramActiveTriangles,
           area: snapshot.currentShadedPct.tangram6, fallback: snapshot.tangramFallbackActive, reason: snapshot.tangramFallbackReason,
           lutBytes: snapshot.lutBytes, quality: snapshot.cutoutQuality ?? snapshot.tangramQuality,
           step: step?.textContent, displayedCount,
@@ -396,11 +398,13 @@ function verifyLive(report, sheet, lang) {
     assert.equal(active, tangram);
     assert.equal(fallback, !blend);
     assert.equal(reason, blend ? 'none' : 'mode');
-    assert.equal(lutBytes.tangram, 3360 * 20);
+    const rowCount = item.totalRows;
+    assert(item.species === 'broadleaf' ? [3360, 4928].includes(rowCount) : rowCount === 3360);
+    assert.equal(lutBytes.tangram, rowCount * 20);
     assert.equal(lutBytes.far, 896 * 8);
     if (blend) {
       assert.equal(active, item.expected, JSON.stringify(item));
-      assert.equal(item.quality.totalRows, 3360);
+      assert.equal(item.quality.totalRows, rowCount);
       assert.equal(item.quality.certifiedModes, 'blend+parallax');
       assert(item.quality.minAngleDeg >= 18);
     } else {
@@ -410,7 +414,7 @@ function verifyLive(report, sheet, lang) {
     if (sheet === 'pipeline') {
       assert(item.pipeline && item.margin && item.verified === blend, JSON.stringify(item));
       const localized = item.pipelineText.replace(/[۰-۹]/g, digit => String(digit.charCodeAt(0) - 0x06f0));
-      assert.match(localized, /5×3360/);
+      assert(localized.includes(`5×${rowCount}`));
       assert.match(localized, /2×896/);
       assert.match(item.pipelineText, lang === 'en' ? /Blend.{0,8}Parallax/s : /ترکیب\s*\+\s*عمق/s);
     } else {
@@ -547,12 +551,12 @@ async function main() {
   const injectClip = options.includes('--inject-clip');
   const temp = await makeTemp(mode);
   if (mode === 'holdout') {
-    const { denseTangramHoldout } = await cpuApi(temp);
+    const { denseTangramHoldout, bakedCutouts } = await cpuApi(temp);
     const atlasDir = resolve(options.find(value => !value.startsWith('--')) ?? join(work, 'tmp-s5'));
     for (const name of injectClip ? ['broadleaf'] : species) {
       const [alpha, depth] = await Promise.all(['alpha', 'depth'].map(async channel =>
         gunzipSync(await readFile(join(atlasDir, `${name}-${channel}.gz`)))));
-      console.log(JSON.stringify(denseTangramHoldout(name, alpha, depth, { quick: options.includes('--quick'), injectClip })));
+      console.log(JSON.stringify(await denseTangramHoldout(name, alpha, depth, { quick: options.includes('--quick'), injectClip }, bakedCutouts[name])));
     }
     return;
   }

@@ -84,7 +84,7 @@ if (!isMainThread) {
   if (legacySlot !== undefined) {
     parentPort.postMessage(api.bakeRows(species, atlas, legacySlot, workers));
   } else {
-    const local = api.continuousWorker(atlas, species);
+    const local = api.continuousWorker(atlas, species, species === 'broadleaf' ? api.BROADLEAF_NEAR_SPLIT_R : undefined);
     parentPort.postMessage({ rows: rows.map(local.bake) });
   }
 }
@@ -124,7 +124,7 @@ async function bake(pilotOnly) {
       const baked = api.bakeSpecies(species, atlas, chunks);
       previous = { lut: Buffer.from(baked.bytes).toString('base64'), atlas: gzipSync(baked.certificate).toString('base64'), coverage: baked.coverage };
     }
-    const packed = Buffer.from(previous.lut, 'base64');
+    const packed = previous.cutoutLutGzipBase64 ? gunzipSync(Buffer.from(previous.cutoutLutGzipBase64, 'base64')) : Buffer.from(previous.lut, 'base64');
     const legacyWidth = api.LEGACY_LUT_WIDTH * 4, previousWidth = packed.length / api.LEGACY_TOTAL_ROWS;
     const compact = Buffer.alloc(api.LEGACY_TOTAL_ROWS * legacyWidth);
     // Every atlas admitted by the new certificate also satisfies the legacy mesh proof.
@@ -150,25 +150,28 @@ async function bake(pilotOnly) {
     })));
   }
   const projections = [], summaries = [];
+  const splitFor = species => species === 'broadleaf' ? api.BROADLEAF_NEAR_SPLIT_R : undefined;
   for (const species of allSpecies) {
+    const nearSplitR = splitFor(species), views = api.lockedViews(nearSplitR);
+    const count = api.tangramRowCount(nearSplitR);
     // Broadleaf 2163 has two reference samples on a nearly collinear shared edge.
-    const rows = [...new Set([2394, ...(species === 'broadleaf' ? [2163] : []), api.benchmarkViews[56].rowIndex, api.benchmarkViews[41].rowIndex,
-      api.benchmarkViews[9].rowIndex, api.benchmarkViews[63].rowIndex, 3201, 3304,
-      ...api.benchmarkViews.map(v => v.rowIndex), ...Array.from({ length: 13 }, (_, i) => (i * 253 + 117) % 3360)])];
+    const rows = [...new Set([2394, ...(species === 'broadleaf' ? [2163, 4186] : []), views[56].rowIndex, views[41].rowIndex,
+      views[9].rowIndex, views[63].rowIndex, 3201, 3304,
+      ...views.map(v => v.rowIndex), ...Array.from({ length: 13 }, (_, i) => (i * 253 + 117) % count)])];
     const t = performance.now(), results = await run(species, rows);
     const timings = results.flatMap(r => r.rows);
     const byRow = new Map(timings.map(r => [r.row, r]));
-    const pilotBytes = Buffer.alloc(api.TANGRAM_TOTAL_ROWS * 20);
+    const pilotBytes = Buffer.alloc(count * 20);
     for (const r of timings) pilotBytes.set(r.bytes, r.row * 20);
     const { atlas, compact } = speciesData[species], v2 = baseline && Buffer.from(baseline[species].lut, 'base64');
-    const audit = api.auditLockedViews(species, atlas, pilotBytes, compact, v2);
+    const audit = api.auditLockedViews(species, atlas, pilotBytes, compact, v2, nearSplitR);
     const histogram = views => [3, 4, 5, 6].map(n => views.filter(v => byRow.get(v.rowIndex).triCount === n).length);
-    const summary = { species, ...audit, hist64: histogram(api.benchmarkViews), hist85: histogram(api.benchmarkViews.filter(v => v.el === 85)) };
+    const summary = { species, ...audit, hist64: histogram(views), hist85: histogram(views.filter(v => v.el === 85)) };
     summaries.push(summary);
     console.log(JSON.stringify(summary));
     await writeFile(join(work, 'pilot-' + species + '.json'), JSON.stringify(summary, null, 2));
     if (species === 'broadleaf') {
-      const fixture = timings.find(r => r.row === 2394);
+      const fixture = timings.find(r => r.row === 4186);
       const frozenRadeonPixels = api.replayFrozen(fixture.bytes, speciesData[species].a, speciesData[species].d);
       assert.throws(() => api.replayFrozen(fixture.bytes, speciesData[species].a, speciesData[species].d, true), /of [1-9][0-9]* missed/);
       console.log(JSON.stringify({ frozenRadeonPixels, clippedControlRejected: true }));
@@ -176,7 +179,7 @@ async function bake(pilotOnly) {
     // Worker times include simultaneous CPU contention; initialization happens once per worker in the full bake.
     const summedMs = timings.reduce((sum, r) => sum + r.ms, 0);
     const workerSetup = Math.max(0, performance.now() - t - Math.max(...results.map(batch => batch.rows.reduce((s, r) => s + r.ms, 0))));
-    const projectedMinutes = (summedMs / rows.length * api.TANGRAM_TOTAL_ROWS / workers + workerSetup) / 60000;
+    const projectedMinutes = (summedMs / rows.length * count / workers + workerSetup) / 60000;
     projections.push(projectedMinutes);
     console.log(JSON.stringify({
       pilot: species, projectedMinutes, rows: timings.map(({ row, area, support, witness, triCount, angle, frozenPixels, proofMs, ms }) =>
@@ -194,10 +197,12 @@ async function bake(pilotOnly) {
   if (pilotOnly) return;
   const fullStart = performance.now(), entries = {}, reports = [];
   for (const species of allSpecies) {
+    const nearSplitR = splitFor(species), views = api.lockedViews(nearSplitR);
+    const count = api.tangramRowCount(nearSplitR);
     const before = performance.now();
-    const chunks = await run(species, Array.from({ length: api.TANGRAM_TOTAL_ROWS }, (_, i) => i));
+    const chunks = await run(species, Array.from({ length: count }, (_, i) => i));
     const rows = chunks.flatMap(c => c.rows).sort((a, b) => a.row - b.row);
-    assert.equal(rows.length, api.TANGRAM_TOTAL_ROWS);
+    assert.equal(rows.length, count);
     const bytes = Buffer.alloc(rows.length * 20);
     for (const [i, row] of rows.entries()) { assert.equal(i, row.row); bytes.set(row.bytes, i * 20); }
     const { atlas, a, d, compact, previous, packed, previousWidth } = speciesData[species];
@@ -221,21 +226,21 @@ async function bake(pilotOnly) {
       activeTriangles: sum('triCount'), totalRows: rows.length, certifiedModes: 'blend+parallax', fineCertificateBytes
     };
     const v2 = previousWidth === 60 ? packed : baseline && Buffer.from(baseline[species].lut, 'base64');
-    const { coverage, seamGuardEmptyReduction } = api.auditLockedViews(species, atlas, bytes, compact, v2);
-    entries[species] = { lut: compact.toString('base64'), atlas: previous.atlas, coverage, quality, tangramV3Base64: bytes.toString('base64'), fineCert };
+    const { coverage, seamGuardEmptyReduction } = api.auditLockedViews(species, atlas, bytes, compact, v2, nearSplitR);
+    entries[species] = { cutoutLutGzipBase64: gzipSync(compact, { level: 9 }).toString('base64'), nearSplitR, atlas: previous.atlas, coverage, quality, tangramV3Base64: bytes.toString('base64'), fineCert };
     const v2Area = v2 ? rows.reduce((sum, r) => {
-      const old = api.legacyCutoutRowForTangram(r.row);
+      const old = api.legacyCutoutRowForTangram(r.row, nearSplitR);
       return sum + api.nominalV2Area(v2, old);
     }, 0) / rows.length : null;
     const report = {
       species, seamGuardEmptyReduction, coverage, seconds: (performance.now() - before) / 1000, workers, hist: hist(rows),
-      hist64: hist(api.benchmarkViews.map(v => rows[v.rowIndex])), hist85: hist(api.benchmarkViews.filter(v => v.el === 85).map(v => rows[v.rowIndex])),
+      hist64: hist(views.map(v => rows[v.rowIndex])), hist85: hist(views.filter(v => v.el === 85).map(v => rows[v.rowIndex])),
       area: sum('area') / rows.length, support: sum('support') / rows.length, witness: sum('witness') / rows.length, v2Area, continuousExcess: (sum('support') - sum('witness')) / rows.length,
       minClearance: min('clearance'), fineCertificateBytes, fineBase64: fineCert.fineAlphaBase64.length + fineCert.fineDepthBase64.length,
       tangramBytes: bytes.length, tangramBase64: entries[species].tangramV3Base64.length, legacyBytes: compact.length,
       minAngle: min('angle'), minGuardAngle: min('guardAngle'), CPU: true, Radeon: true, frozenPixels: sum('frozenPixels')
     };
-    if (species === 'broadleaf') report.frozenRadeonPixels = api.replayFrozen(bytes.subarray(2394*20,2395*20), a, d);
+    if (species === 'broadleaf') report.frozenRadeonPixels = api.replayFrozen(bytes.subarray(4186*20,4187*20), a, d);
     reports.push(report); console.log(JSON.stringify(report));
   }
   const source = printBaked(entries);
@@ -285,7 +290,8 @@ async function bundleSize(source) {
 if (isMainThread && process.argv[2] === '--clipped-control') {
   const api = await import(await bundleBaker());
   const baked = (await readBaked()).broadleaf;
-  const bytes = Buffer.from(baked.tangramV3Base64, 'base64').subarray(2394 * 20, 2395 * 20);
+  const row = baked.nearSplitR ? 4186 : 2394;
+  const bytes = Buffer.from(baked.tangramV3Base64, 'base64').subarray(row * 20, (row + 1) * 20);
   const a = gunzipSync(await readFile(join(captureDir, 'broadleaf-alpha.gz')));
   const d = gunzipSync(await readFile(join(captureDir, 'broadleaf-depth.gz')));
   api.replayFrozen(bytes, a, d, true);

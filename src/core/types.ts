@@ -38,6 +38,9 @@ export const TANGRAM_UPPER_ROWS = TANGRAM_UPPER_ROWS_PER_TIER * TANGRAM_TIERS;
 export const TANGRAM_TOTAL_ROWS = TANGRAM_ROWS_PER_TIER * TANGRAM_TIERS;
 export const CUTOUT_NEAR = 2.35;
 export const CUTOUT_FAR = 6;
+export const BROADLEAF_NEAR_SPLIT_R = 3.4;
+export const tangramRowCount = (nearSplitR?: number) =>
+  TANGRAM_TOTAL_ROWS + (nearSplitR === undefined ? 0 : TANGRAM_UPPER_ROWS_PER_TIER);
 export const CUTOUT_FALLBACK = CUTOUT_ROW_COUNT;
 export const CUTOUT_MIN_SIN = -0.205;
 // Account for Float32 view transforms at the inclusive distance and elevation limits.
@@ -157,7 +160,9 @@ export interface TangramQualitySummary {
 }
 
 export interface BakedSpeciesCutouts {
-  lut: string;
+  lut?: string;
+  cutoutLutGzipBase64?: string;
+  nearSplitR?: number;
   atlas: string;
   coverage: Omit<CoverageVerification, 'blendedOnly'>;
   quality?: TangramQualitySummary;
@@ -184,6 +189,7 @@ export interface TreeAsset {
   tangramLut: THREE.DataTexture;
   tangramRows: readonly TangramRow[];
   tangramAssetValid: boolean;
+  nearSplitR?: number;
   lutBytes: EngineSnapshot['lutBytes'];
   cutoutRows: {
     valid: boolean;

@@ -8,7 +8,7 @@ import { bakeOctahedralAtlases, cutoutRowView, isHemiBasisRow, selectTangramRow 
 import {
   ATLAS_CERT_BLOCK, ATLAS_GRID, ATLAS_SIZE, CUTOUT_FALLBACK, CUTOUT_HORIZON_TIER_ROWS, CUTOUT_LUT_WIDTH,
   CUTOUT_TRI_COUNT, CUTOUT_UPPER_ROWS, FAR_BYTES_PER_ROW, LEGACY_LUT_WIDTH, LEGACY_TOTAL_ROWS, STAR_LUT_WIDTH,
-  STRIPS_LUT_WIDTH, TANGRAM_BYTES_PER_ROW, TANGRAM_TEX_HEIGHT, TANGRAM_TEX_WIDTH, TANGRAM_TOTAL_ROWS,
+  STRIPS_LUT_WIDTH, TANGRAM_BYTES_PER_ROW, TANGRAM_TEX_ROWS_PER_SCANLINE, TANGRAM_TEX_WIDTH, tangramRowCount,
   TANGRAM_UPPER_ROWS_PER_TIER, TILE_SIZE,
   type BakedSpeciesCutouts, type CutoutShapes, type EngineSnapshot, type SpeciesId, type TangramRow, type TreeAsset,
 } from './types';
@@ -39,10 +39,14 @@ function fromBase64(value: string) {
   return bytes;
 }
 
-async function unpackAtlas(value: string) {
+async function unpackGzip(value: string) {
   const compressed = new Blob([fromBase64(value)]);
   const stream = compressed.stream().pipeThrough(new DecompressionStream('gzip'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+export function decodeLegacyLut(baked: BakedSpeciesCutouts) {
+  return baked.cutoutLutGzipBase64 ? unpackGzip(baked.cutoutLutGzipBase64) : fromBase64(baked.lut ?? '');
 }
 
 function average(rows: Areas[]): Areas {
@@ -54,7 +58,7 @@ function average(rows: Areas[]): Areas {
 const tangramAreaPct = (row?: TangramRow) => row?.valid ? 100 * row.nominalArea : 100;
 
 export async function loadBakedCutouts(baked: BakedSpeciesCutouts, albedo: Uint8Array, depth: Uint8Array):
-  Promise<Pick<TreeAsset, 'cutoutLut' | 'tangramLut' | 'tangramRows' | 'tangramAssetValid' | 'lutBytes'
+  Promise<Pick<TreeAsset, 'nearSplitR' | 'cutoutLut' | 'tangramLut' | 'tangramRows' | 'tangramAssetValid' | 'lutBytes'
     | 'cutoutRows' | 'cutoutDecodeMs' | 'cutoutInitMs' | 'elevationCurve' | 'meanAreaPct' | 'coverage' | 'tangramQuality'>> {
   const start = performance.now();
   const compactStride = LEGACY_LUT_WIDTH * 4;
@@ -62,7 +66,7 @@ export async function loadBakedCutouts(baked: BakedSpeciesCutouts, albedo: Uint8
   const legacyBytes = new Uint8Array(compactStride * LEGACY_TOTAL_ROWS);
   const legacyBakedValid = new Uint8Array(LEGACY_TOTAL_ROWS);
   try {
-    const decoded = fromBase64(baked.lut);
+    const decoded = await decodeLegacyLut(baked);
     if (decoded.length === legacyBytes.length) {
       legacyBytes.set(decoded);
       for (let i = 0; i < LEGACY_TOTAL_ROWS; i++) legacyBakedValid[i] = Number(decoded[i * compactStride + 6] > 0);
@@ -86,17 +90,18 @@ export async function loadBakedCutouts(baked: BakedSpeciesCutouts, albedo: Uint8
   let validTiles: Uint8Array | undefined;
   if (typeof DecompressionStream === 'function') {
     try {
-      validTiles = validateAtlasCertificate(albedo, depth, await unpackAtlas(baked.atlas));
+      validTiles = validateAtlasCertificate(albedo, depth, await unpackGzip(baked.atlas));
     } catch {
       // The live atlas is still usable with the full card when its certificate cannot be verified.
     }
   }
   const fine = baked.fineCert;
-  const tangramAssetValid = tangramBytes?.length === TANGRAM_TOTAL_ROWS * TANGRAM_BYTES_PER_ROW
+  const rowCount = tangramRowCount(baked.nearSplitR);
+  const tangramAssetValid = tangramBytes?.length === rowCount * TANGRAM_BYTES_PER_ROW
     && validTiles?.every(tile => tile === 1) === true
     && fine?.grid === ATLAS_GRID && fine.tileSize === TILE_SIZE
     && validateLiveFineAtlasCertificate(fine, albedo, depth).valid;
-  const { data: tangramTexels, rows: tangramRows } = packTangramTexture(tangramAssetValid ? tangramBytes : undefined);
+  const { data: tangramTexels, rows: tangramRows } = packTangramTexture(tangramAssetValid ? tangramBytes : undefined, rowCount);
   const tileFill = new Float32Array(ATLAS_GRID ** 2);
   for (let y = 2; y < ATLAS_SIZE; y += ATLAS_CERT_BLOCK) for (let x = 2; x < ATLAS_SIZE; x += ATLAS_CERT_BLOCK) {
     tileFill[Math.floor(y / TILE_SIZE) * ATLAS_GRID + Math.floor(x / TILE_SIZE)] += albedo[(y * ATLAS_SIZE + x) * 4 + 3] / 255;
@@ -125,7 +130,7 @@ export async function loadBakedCutouts(baked: BakedSpeciesCutouts, albedo: Uint8
     const e = THREE.MathUtils.degToRad(elevationDeg);
     const rows = Array.from({ length: 48 }, (_, i) => {
       const az = (i + 0.5) * TAU / 48;
-      const { legacyRowIndex, rowIndex } = selectTangramRow([Math.cos(e) * Math.sin(az), Math.sin(e), Math.cos(e) * Math.cos(az)], Infinity);
+      const { legacyRowIndex, rowIndex } = selectTangramRow([Math.cos(e) * Math.sin(az), Math.sin(e), Math.cos(e) * Math.cos(az)], Infinity, baked.nearSplitR);
       return { ...cutoutRows[legacyRowIndex].area, tangram6: tangramAreaPct(tangramRows[rowIndex]) };
     });
     const a = average(rows);
@@ -134,9 +139,10 @@ export async function loadBakedCutouts(baked: BakedSpeciesCutouts, albedo: Uint8
   });
   return {
     cutoutLut: makeLut(legacyBytes, LEGACY_LUT_WIDTH, LEGACY_TOTAL_ROWS),
-    tangramLut: makeLut(tangramTexels, TANGRAM_TEX_WIDTH, TANGRAM_TEX_HEIGHT),
+    nearSplitR: baked.nearSplitR,
+    tangramLut: makeLut(tangramTexels, TANGRAM_TEX_WIDTH, Math.ceil(rowCount / TANGRAM_TEX_ROWS_PER_SCANLINE)),
     tangramRows, tangramAssetValid,
-    lutBytes: { tangram: TANGRAM_BYTES_PER_ROW * TANGRAM_TOTAL_ROWS, far: FAR_BYTES_PER_ROW * LEGACY_TOTAL_ROWS,
+    lutBytes: { tangram: TANGRAM_BYTES_PER_ROW * rowCount, far: FAR_BYTES_PER_ROW * LEGACY_TOTAL_ROWS,
       strips: STRIPS_LUT_WIDTH * 4 * LEGACY_TOTAL_ROWS, star: STAR_LUT_WIDTH * 4 * LEGACY_TOTAL_ROWS },
     cutoutRows, cutoutDecodeMs, cutoutInitMs: performance.now() - start, elevationCurve,
     meanAreaPct: { ...average(cutoutRows.slice(0, CUTOUT_TRI_COUNT).map(row => row.area)),
