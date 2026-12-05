@@ -1,10 +1,10 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { BAND_SCALE } from '../core/cutout-layout';
+import { exceedsCertifiedCardGuard, msaaSampleGuard, perspectiveCardGuard } from '../core/cutout-layout';
 import { buildTreeAsset, computeCutoutAreaForTri } from '../core/cutouts';
-import { cutoutRowAt, horizonCutoutRow, selectCutoutRow, selectViewTriangle, uprightCardBasis } from '../core/octahedral';
+import { cutoutRowAt, horizonCutoutRow, selectCutoutRow, selectViewTriangle } from '../core/octahedral';
 import {
-  ATLAS_CELLS, CUTOUT_FALLBACK, CUTOUT_LUT_WIDTH, CUTOUT_NEAR, CUTOUT_ROW_COUNT, CUTOUT_SEAM_PAD, CUTOUT_VIEW_EPSILON,
+  ATLAS_CELLS, CUTOUT_FALLBACK, CUTOUT_NEAR, CUTOUT_ROW_COUNT, CUTOUT_VIEW_EPSILON,
   STAR_LUT_WIDTH, STRIPS_LUT_WIDTH, TANGRAM_LUT_WIDTH,
   type BenchmarkReport, type EngineController, type EngineSnapshot, type EngineState, type ForestElevationPreset, type ForestMethodId,
   type LanguageId, type SingleMethodId, type SpeciesId, type ThemeId, type TreeAsset,
@@ -134,8 +134,10 @@ export function forestPresetPosition(position: THREE.Vector3, elevation: ForestE
 }
 
 function activeTrianglesForRow(asset: TreeAsset, row: number, method: ImpostorMethod) {
+  const cutout = asset.cutoutRows[row];
+  if (!cutout?.valid) return 2;
   let count = 0;
-  for (const polygon of asset.cutoutRows[row].shapes[method]) {
+  for (const polygon of cutout.shapes[method]) {
     const a = polygon[0];
     for (let i = 2; i < polygon.length; i++) {
       const b = polygon[i - 1], c = polygon[i];
@@ -146,44 +148,10 @@ function activeTrianglesForRow(asset: TreeAsset, row: number, method: ImpostorMe
   return count;
 }
 
-function tangramGuardThresholds(asset: TreeAsset) {
-  const bytes = asset.cutoutLut.image.data as Uint8Array;
-  return asset.cutoutRows.map(({ valid }, row) => {
-    const thresholds: number[] = [];
-    if (!valid) return thresholds;
-    const start = row * CUTOUT_LUT_WIDTH * 4;
-    for (let band = 0; band < 3; band++) {
-      const height = bytes[start + band + 1] - bytes[start + band];
-      const offset = start + (band + 1) * 4;
-      const l0 = bytes[offset], r0 = bytes[offset + 1], l1 = bytes[offset + 2], r1 = bytes[offset + 3];
-      const bottom = r0 - l0, top = r1 - l1;
-      if (height <= 0 || (bottom === 0 && top === 0)) continue;
-      // Below the shader's seam pad, the outward MSAA offset must reopen a pinched edge.
-      const narrowWidth = Math.min(bottom, top) * BAND_SCALE - Math.abs(top - bottom) / height * CUTOUT_SEAM_PAD;
-      if (narrowWidth < 0) {
-        const normals = Math.hypot(1, (l1 - l0) / height) + Math.hypot(1, (r1 - r0) / height);
-        thresholds.push(-narrowWidth / normals);
-      }
-    }
-    return thresholds;
-  });
-}
-
-function collapsedColorTips(thresholds: number[], eye: THREE.Vector3, extent: number, backward: THREE.Vector3, sampleGuard: number) {
-  const normal = eye.clone().setY(Math.max(0, eye.y));
-  const distanceSquared = normal.lengthSq();
-  const { right, up } = uprightCardBasis(normal.normalize());
-  const farW = eye.dot(backward) + extent * (Math.abs(right.dot(backward)) + Math.abs(up.dot(backward)));
-  const guard = sampleGuard * farW / extent * (1 + extent ** 2 / Math.max(distanceSquared, 1e-8));
-  let collapsed = 0;
-  for (const threshold of thresholds) if (guard <= threshold) collapsed++;
-  return collapsed;
-}
-
 export async function createEngine(container: HTMLElement): Promise<EngineController> {
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
   const gl = renderer.getContext();
-  const hasMsaa = gl.getParameter(gl.SAMPLE_BUFFERS) > 0 && gl.getParameter(gl.SAMPLES) > 1;
+  const samples = gl.getParameter(gl.SAMPLES) as number;
   let asset: TreeAsset;
   try {
     asset = await buildTreeAsset(renderer, 'broadleaf');
@@ -194,21 +162,6 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
   const assets = new Map<SpeciesId, TreeAsset>([['broadleaf', asset]]);
   const identity = getRendererIdentity(gl);
   const canvas = renderer.domElement;
-  const tangramThresholds = new WeakMap<TreeAsset, number[][]>();
-  const cardEye = new THREE.Vector3();
-  const cameraBackward = new THREE.Vector3();
-  function getTangramThresholds() {
-    let thresholds = tangramThresholds.get(asset);
-    if (!thresholds) {
-      thresholds = tangramGuardThresholds(asset);
-      tangramThresholds.set(asset, thresholds);
-    }
-    return thresholds;
-  }
-  function sampleGuardFor(camera: THREE.PerspectiveCamera) {
-    const projection = camera.projectionMatrix.elements;
-    return 0.405 / Math.min(canvas.width * projection[0], canvas.height * projection[5]);
-  }
   canvas.tabIndex = 0;
   canvas.setAttribute('aria-label', 'نمای سه‌بعدی درخت');
   canvas.style.display = 'block';
@@ -255,14 +208,16 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
   };
   const methods = Object.keys(geometries) as ImpostorMethod[];
   const viewPosition = new THREE.Vector3();
-  const uniforms = createImpostorUniforms(asset, viewPosition, hasMsaa);
+  const uniforms = createImpostorUniforms(asset, viewPosition, samples > 1);
   const farUniforms = { ...uniforms, uLodTint: { value: new THREE.Color(0) } };
   const singleUniforms = { ...uniforms, uLodTint: { value: new THREE.Color(0) } };
-  const materials = new Map(methods.map((method) => [method, createImpostorMaterial(method, uniforms)]));
-  const singleMaterials = new Map(methods.map((method) => [method, createImpostorMaterial(method, singleUniforms)]));
+  // Share the Float32 guard between CPU reporting and vertex shaders at the certification limit.
+  const singleCardGuard = { value: 0 };
+  const materials = new Map(methods.map((method) => [method, createImpostorMaterial(method, uniforms, samples, singleCardGuard)]));
+  const singleMaterials = new Map(methods.map((method) => [method, createImpostorMaterial(method, singleUniforms, samples, singleCardGuard)]));
   const depthMaterials = new Map(methods.map((method) => [method, createImpostorDepthMaterial(method, singleUniforms)]));
-  const wires = new Map(methods.map((method) => [method, createImpostorWireframe(method, geometries[method], singleUniforms)]));
-  const farMaterial = createImpostorMaterial('far1', farUniforms);
+  const wires = new Map(methods.map((method) => [method, createImpostorWireframe(method, geometries[method], singleUniforms, singleCardGuard)]));
+  const farMaterial = createImpostorMaterial('far1', farUniforms, samples, singleCardGuard);
   const hero = new THREE.Mesh(geometries.tangram, singleMaterials.get('tangram')!);
   hero.castShadow = true;
   hero.onBeforeShadow = renderer => {
@@ -312,8 +267,20 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
   const meanFar = new Float64Array(methods.length);
   const midMatrices = midBatch.instanceMatrix.array;
   const farMatrices = farBatch.instanceMatrix.array;
+  const midGuards = new Float32Array(TREE_COUNT);
+  const farGuards = new Float32Array(TREE_COUNT);
+  const midGuardAttribute = new THREE.InstancedBufferAttribute(midGuards, 1).setUsage(THREE.DynamicDrawUsage);
+  const farGuardAttribute = new THREE.InstancedBufferAttribute(farGuards, 1).setUsage(THREE.DynamicDrawUsage);
+  for (const method of ['tangram', 'star', 'strips'] as const) geometries[method].setAttribute('aCardGuard', midGuardAttribute);
+  geometries.far1.setAttribute('aCardGuard', farGuardAttribute);
+  const viewport = new THREE.Vector4();
+  const sampleGuardFor = (camera: THREE.PerspectiveCamera) => {
+    renderer.getCurrentViewport(viewport);
+    return msaaSampleGuard(samples, viewport.z, viewport.w, camera.projectionMatrix.elements);
+  };
   let layoutSpecies: SpeciesId | undefined;
   let layoutPixelHeight = 0;
+  let layoutSampleGuard = 0;
   let nearCount = 0;
   let visibleCount = 0;
   let nearTangramTriangles = 0;
@@ -322,6 +289,7 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
   let starTriangles = 0;
   let starNearTriangles = 0;
   let activeFarTriangles = 0;
+  let forestHasCutoutFallback = false;
   let forestCameraDirty = false;
   let forestPreparationMs = 0;
   let forestDraw: ForestDrawStats = { visibleTrees: 0, submittedTriangles: 0, activeTriangles: 0, midCount: 0, farCount: 0, drawCalls: 0, meanShadedPct: 0 };
@@ -384,8 +352,10 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
   function prepareForest(camera: THREE.PerspectiveCamera) {
     camera.updateMatrixWorld();
     const pixelHeight = canvas.height;
+    const sampleGuard = sampleGuardFor(camera);
     if (layoutSpecies === asset.species && layoutPixelHeight === pixelHeight
-      && layoutView.equals(camera.matrixWorldInverse) && layoutProjection.equals(camera.projectionMatrix)) return;
+      && layoutSampleGuard === sampleGuard && layoutView.equals(camera.matrixWorldInverse)
+      && layoutProjection.equals(camera.projectionMatrix)) return;
     let forest = packedForests.get(asset.species);
     if (!forest) {
       forestLayout ??= createForestLayout();
@@ -400,9 +370,6 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
     const f32 = Math.fround;
     const eyeX = f32(eye.x), eyeY = f32(eye.y), eyeZ = f32(eye.z);
     const viewMatrix = camera.matrixWorldInverse.elements;
-    const thresholds = hasMsaa ? getTangramThresholds() : null;
-    const sampleGuard = sampleGuardFor(camera);
-    cameraBackward.setFromMatrixColumn(camera.matrixWorld, 2);
     forestFrustum.setFromProjectionMatrix(projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
     nearBins.fill(0);
     farBins.fill(0);
@@ -430,8 +397,11 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
         const dz = eye.z - z;
         const radius = scale * asset.radius;
         const gpuHeight = f32(eyeY - y);
+        const guard = perspectiveCardGuard(sampleGuard, scale * asset.cardHalfExtent, depth, dx, height, dz, viewMatrix);
         let row: number;
-        if (gpuHeight < 0) {
+        if (exceedsCertifiedCardGuard(guard)) {
+          row = CUTOUT_FALLBACK;
+        } else if (gpuHeight < 0) {
           // Use the uploaded camera and instance matrix precision at perimeter seams.
           const gpuDX = f32(eyeX - x), gpuDZ = f32(eyeZ - z);
           const lx = f32(f32(c * gpuDX) - f32(s * gpuDZ));
@@ -447,34 +417,37 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
           const distance = Math.hypot(dx, height, dz) / radius;
           row = distance < CUTOUT_NEAR - CUTOUT_VIEW_EPSILON ? CUTOUT_FALLBACK : cutoutRowAt(gridU * 2, gridV * 2, distance);
         }
-        const rowThresholds = thresholds?.[row];
-        if (rowThresholds?.length) {
-          const collapsed = collapsedColorTips(rowThresholds, cardEye.set(dx, height, dz),
-            asset.cardHalfExtent * scale, cameraBackward, sampleGuard);
-          if (mid) nearTangramTriangles -= collapsed;
-          else farTangramTriangles -= collapsed;
-        }
         const matrices = mid ? midMatrices : farMatrices;
-        const offset = (mid ? nearCount++ : farCount++) * 16;
+        const index = mid ? nearCount++ : farCount++;
+        const offset = index * 16;
         for (let column = 0; column < 16; column++) matrices[offset + column] = packed[i + column];
+        (mid ? midGuards : farGuards)[index] = guard;
         (mid ? nearBins : farBins)[row]++;
       }
     }
     // Both LOD and full geometry submit the same ordered instance population.
     visibleCount = nearCount + farCount;
     midMatrices.set(farMatrices.subarray(0, farCount * 16), nearCount * 16);
+    midGuards.set(farGuards.subarray(0, farCount), nearCount);
     midBatch.instanceMatrix.clearUpdateRanges();
     farBatch.instanceMatrix.clearUpdateRanges();
     midBatch.instanceMatrix.addUpdateRange(0, visibleCount * 16);
     farBatch.instanceMatrix.addUpdateRange(0, farCount * 16);
     midBatch.instanceMatrix.needsUpdate = farBatch.instanceMatrix.needsUpdate = true;
+    midGuardAttribute.clearUpdateRanges();
+    farGuardAttribute.clearUpdateRanges();
+    midGuardAttribute.addUpdateRange(0, visibleCount);
+    farGuardAttribute.addUpdateRange(0, farCount);
+    midGuardAttribute.needsUpdate = farGuardAttribute.needsUpdate = true;
     meanNear.fill(0);
     meanFar.fill(0);
     stripsTriangles = starTriangles = starNearTriangles = activeFarTriangles = 0;
+    forestHasCutoutFallback = false;
     for (let i = 0; i <= CUTOUT_FALLBACK; i++) {
       const count = nearBins[i] + farBins[i];
       if (count === 0) continue;
-      const activeTriangles = hasMsaa ? 2 * asset.cutoutRows[i].shapes.tangram.length : activeTrianglesForRow(asset, i, 'tangram');
+      if (!asset.cutoutRows[i].valid) forestHasCutoutFallback = true;
+      const activeTriangles = activeTrianglesForRow(asset, i, 'tangram');
       nearTangramTriangles += nearBins[i] * activeTriangles;
       farTangramTriangles += farBins[i] * activeTriangles;
       stripsTriangles += count * activeTrianglesForRow(asset, i, 'strips');
@@ -491,6 +464,7 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
     }
     layoutSpecies = asset.species;
     layoutPixelHeight = pixelHeight;
+    layoutSampleGuard = sampleGuard;
     layoutView.copy(camera.matrixWorldInverse);
     layoutProjection.copy(camera.projectionMatrix);
     forestPreparationMs = performance.now() - started;
@@ -550,25 +524,27 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
 
   function singleActiveTriangles() {
     const method = state.singleMethod;
-    if (method === 'mesh') return asset.sourceTriangleCount;
-    if (method !== 'tangram' || !hasMsaa) return activeTrianglesForRow(asset, cutoutRow, method);
-    const count = 2 * asset.cutoutRows[cutoutRow].shapes.tangram.length;
-    const thresholds = getTangramThresholds()[cutoutRow];
-    if (thresholds.length === 0) return count;
-    singleCamera.updateMatrixWorld();
-    cameraBackward.setFromMatrixColumn(singleCamera.matrixWorld, 2);
-    return count - collapsedColorTips(thresholds, singleCamera.position, asset.cardHalfExtent,
-      cameraBackward, sampleGuardFor(singleCamera));
+    return method === 'mesh' ? asset.sourceTriangleCount : activeTrianglesForRow(asset, cutoutRow, method);
   }
 
   function getSnapshot(): EngineSnapshot {
-    const activeTriangles = state.sceneMode === 'forest' ? forestDraw.activeTriangles : singleActiveTriangles();
+    const forest = state.sceneMode === 'forest';
+    const forestMethod = FOREST_MODE[state.forestMethod].method;
+    const activeTriangles = forest ? forestDraw.activeTriangles : singleActiveTriangles();
+    const rowFallback = !asset.cutoutRows[cutoutRow]?.valid;
+    const cutoutFallback = forest ? forestMethod !== 'card' && forestHasCutoutFallback
+      : state.singleMethod !== 'card' && state.singleMethod !== 'mesh' && rowFallback;
+    const tangramFallbackActive = forest ? cutoutFallback : rowFallback;
     return {
       state: { ...state }, view, sourceTriangleCount: asset.sourceTriangleCount, activeTriangles,
-      cutoutFallback: state.sceneMode === 'single' && state.singleMethod !== 'card' && state.singleMethod !== 'mesh'
-        && (cutoutRow === CUTOUT_FALLBACK || !asset.cutoutRows[cutoutRow]?.valid),
-      tangramActiveQuads: asset.cutoutRows[cutoutRow].shapes.tangram.length as EngineSnapshot['tangramActiveQuads'],
-      currentShadedPct: area, meanAreaPct: asset.meanAreaPct, elevationCurve: asset.elevationCurve,
+      cutoutFallback,
+      tangramActiveQuads: Math.min(3, Math.max(1, asset.cutoutRows[cutoutRow]?.shapes.tangram.length ?? 1)) as 1 | 2 | 3,
+      tangramActiveTriangles: activeTrianglesForRow(asset, cutoutRow, 'tangram'),
+      tangramFallbackActive,
+      tangramQuality: tangramFallbackActive ? null : asset.tangramQuality,
+      currentShadedPct: forest && forestDraw.visibleTrees > 0
+        ? { ...area, [AREA_KEY[forestMethod]]: forestDraw.meanShadedPct } : area,
+      meanAreaPct: asset.meanAreaPct, elevationCurve: asset.elevationCurve,
       coverage: asset.coverage, bakeMs: asset.bakeMs,
       lutBytes: {
         tangram: TANGRAM_LUT_WIDTH * CUTOUT_ROW_COUNT * 4, strips: STRIPS_LUT_WIDTH * CUTOUT_ROW_COUNT * 4,
@@ -578,6 +554,7 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
         ...identity, treeCount: TREE_COUNT, visibleCount: forestDraw.visibleTrees, submittedTriangles: forestDraw.submittedTriangles,
         activeTriangles: forestDraw.activeTriangles,
         midCount: forestDraw.midCount, farCount: forestDraw.farCount, drawCalls: forestDraw.drawCalls,
+        meanShadedPct: forestDraw.meanShadedPct,
         liveMs, timingKind: 'frame-interval',
       },
       benchmarkReport, benchmarkRunning, benchmarkProgress,
@@ -607,6 +584,16 @@ export async function createEngine(container: HTMLElement): Promise<EngineContro
     view = selectViewTriangle(viewEye);
     cutoutRow = selectCutoutRow(view, viewEye, viewEye.length() / asset.radius);
     area = computeCutoutAreaForTri(asset, cutoutRow);
+    if (state.sceneMode === 'single') {
+      singleCamera.updateMatrixWorld();
+      const viewMatrix = singleCamera.matrixWorldInverse.elements;
+      singleCardGuard.value = perspectiveCardGuard(sampleGuardFor(singleCamera), asset.cardHalfExtent,
+        -viewMatrix[14], viewEye.x, viewEye.y, viewEye.z, viewMatrix);
+      if (exceedsCertifiedCardGuard(singleCardGuard.value)) {
+        cutoutRow = CUTOUT_FALLBACK;
+        area = { ...computeCutoutAreaForTri(asset, cutoutRow), treeFill: area.treeFill };
+      }
+    }
     diagnosticsDirty = true;
   }
 

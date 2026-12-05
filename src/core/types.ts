@@ -37,6 +37,7 @@ export const TILE_SIZE = 256; // 256 x 256 px per view tile -> 2048 x 2048 crisp
 export const ATLAS_SIZE = ATLAS_GRID * TILE_SIZE; // 2048
 export const TILE_GUTTER = 4; // 4 px inner gutter per tile edge (zero tile bleed + zero source clipping)
 export const ALPHA_CUTOFF = 0.5;
+export const A2C_ALPHA_MIN = 0.37;
 export const MAX_PARALLAX_SHIFT = 0.18; // bounded parallax UV offset in tile space (covers 36.7 px broadleaf depth shift)
 
 export type ForestElevationPreset = 8 | 45 | 85;
@@ -50,6 +51,7 @@ export const TANGRAM_BAND_MAX = 1.25;
 export const TANGRAM_FAR_MIN = -1.25;
 export const TANGRAM_FAR_MAX = 2.25;
 export const CUTOUT_SEAM_PAD = 1 / 1024;
+export const MAX_CERTIFIED_CARD_GUARD = 0.375;
 export const STAR_RADIUS_UV = 1.2;
 export const ATLAS_CERT_BLOCK = 4;
 
@@ -85,6 +87,21 @@ export interface CoverageVerification {
   totalOpaqueReferencePx: number;
 }
 
+export interface TangramQualitySummary {
+  minAngleDeg: number;
+  minAngleGuard48Deg: number;
+  minAngleGuard24Deg: number;
+  maxAspect: number;
+  maxSlope: number;
+  sliverCount: number;
+  activeTriangles: number;
+  totalRows: number;
+  minAngleRuntimeGuardDeg?: number;
+  maxTestedGuard?: number;
+  minActiveTriangles?: number;
+  verifiedMsaaSamples?: number;
+}
+
 export interface TreeAsset {
   species: SpeciesId;
   meshGroup: THREE.Group;
@@ -118,6 +135,7 @@ export interface TreeAsset {
     card2: number;
   };
   coverage: CoverageVerification;
+  tangramQuality?: TangramQualitySummary;
   bakeMs: number;
 }
 
@@ -183,10 +201,14 @@ export interface EngineSnapshot {
   view: ViewSelection;
   sourceTriangleCount: number;
   cutoutFallback: boolean;
-  /** Active non-degenerate triangles for the current view/method (2/4/6 for adaptive Tangram). */
+  /** Active non-degenerate triangles for the current view and method. */
   activeTriangles: number;
-  /** Active non-degenerate Tangram quads (1, 2, or 3) for the current view. */
+  /** Active Tangram bands (1, 2, or 3) for the current view. */
   tangramActiveQuads: 1 | 2 | 3;
+  /** Active non-degenerate Tangram triangles for the current view, or 2 on fallback. */
+  tangramActiveTriangles: number;
+  tangramFallbackActive: boolean;
+  tangramQuality?: TangramQualitySummary | null;
   currentShadedPct: {
     treeFill: number;
     tangram6: number;
@@ -213,6 +235,7 @@ export interface EngineSnapshot {
     midCount: number;
     farCount: number;
     drawCalls: number;
+    meanShadedPct: number;
     liveMs: number;
     timingKind: 'gpu-query' | 'frame-interval';
     rendererLabel: string;

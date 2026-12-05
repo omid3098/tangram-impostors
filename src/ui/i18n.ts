@@ -9,6 +9,7 @@ import {
   type LanguageId,
   type SingleMethodId,
   type SpeciesId,
+  type TangramQualitySummary,
   type ThemeId,
 } from '../core/types';
 
@@ -56,7 +57,7 @@ export function formatDecimal(n: number, digits: number, lang: LanguageId): stri
 
 export function formatPct(n: number, lang: LanguageId): string {
   const rounded = Math.round(n);
-  return lang === 'fa' ? `${formatInt(rounded, 'fa')}٪` : `${rounded}%`;
+  return lang === 'fa' ? isoToken(`${formatInt(rounded, 'fa')}٪`, 'fa') : `${rounded}%`;
 }
 
 export function formatDeg(n: number, lang: LanguageId): string {
@@ -101,13 +102,13 @@ function formatTangramLutSpec(bytes: number, lang: LanguageId): string {
   if (bytes === 1960) {
     const dims = formatTangramLutDims(bytes, lang);
     return lang === 'fa'
-      ? `${dims} تکسل، ۱ تا ۳ چهارضلعی`
-      : `${dims} texels, 1–3 quads`;
+      ? `${dims} تکسل، ۱ تا ۳ بخش`
+      : `${dims} texels, 1–3 bands`;
   }
   const rows = Math.max(1, Math.round(bytes / 16));
   return lang === 'fa'
-    ? `${isoToken(`4×${rows}+2×${rows}`, 'fa')} تکسل، ۱ تا ۳ چهارضلعی`
-    : `4×${rows} + 2×${rows} texels, 1–3 quads`;
+    ? `${isoToken(`4×${rows}+2×${rows}`, 'fa')} تکسل، ۱ تا ۳ بخش`
+    : `4×${rows} + 2×${rows} texels, 1–3 bands`;
 }
 
 /** Condense raw WebGL UNMASKED_RENDERER_WEBGL strings into a clean short display name. */
@@ -144,7 +145,7 @@ export interface Strings {
   speciesGroupLabel: string;
   elevationGroupLabel: string;
   singleMethodsCompact: Record<SingleMethodId, string>;
-  singleBarName: (method: SingleMethodId, sourceTris: number, tangramQuads?: 1 | 2 | 3) => string;
+  singleBarName: (method: SingleMethodId, sourceTris: number, tangramTris?: number) => string;
   forestMethods: Record<ForestMethodId, string>;
   species: Record<SpeciesId, string>;
   toggles: {
@@ -269,6 +270,8 @@ export interface Strings {
     ) => string;
     cutoffTangramLabel: string;
     cutoffRow: (label: string, px: number) => string;
+    qualityMargin: (quality: TangramQualitySummary) => string;
+    qualityFallback: string;
     limitsHeading: string;
     limits: [string, string, string];
   };
@@ -299,10 +302,10 @@ const FA_STRINGS: Strings = {
     card: 'کارت',
     mesh: 'مدل',
   },
-  singleBarName: (method, sourceTris, tangramQuads = 3) => {
+  singleBarName: (method, sourceTris, tangramTris = 6) => {
     switch (method) {
       case 'tangram':
-        return `تانگرام ${formatInt(tangramQuads * 2, 'fa')} مثلث`;
+        return `تانگرام ${isoToken(formatInt(tangramTris, 'fa'), 'fa')} مثلث`;
       case 'far1':
         return 'دور ۱ مثلث';
       case 'star':
@@ -348,12 +351,12 @@ const FA_STRINGS: Strings = {
     atlasStat: `شبکهٔ ${GRID_DIM_FA} نما`,
     wasteTitle: '۳. برش و هوای هدررفته',
     wasteTitleMesh: '۳. خود مدل سه‌بعدی',
-    wasteStat: (method, tris, pct, tangramQuads) => {
+    wasteStat: (method, tris, pct, tangramBands) => {
       if (method === 'mesh') {
         return `${formatInt(tris, 'fa')} مثلث، خود درخت ${formatPct(pct, 'fa')}`;
       }
       if (method === 'tangram') {
-        return `${formatInt(tangramQuads, 'fa')} تکه (${formatInt(tris, 'fa')} مثلث)، ${formatPct(pct, 'fa')} فضا`;
+        return `${isoToken(formatInt(tangramBands, 'fa'), 'fa')} بخش (${isoToken(formatInt(tris, 'fa'), 'fa')} مثلث)، ${formatPct(pct, 'fa')} فضا`;
       }
       return `${formatInt(tris, 'fa')} مثلث، ${formatPct(pct, 'fa')} فضا`;
     },
@@ -364,20 +367,21 @@ const FA_STRINGS: Strings = {
     waste: 'هوای هدررفته',
     sheetTitle: 'تحلیل زندهٔ برش',
     atlasDesc: 'از درخت توی ۶۴ زاویه عکس گرفته شده و همه توی یه ورق عکس کنار هم چیده شدن.',
-    cutoutDesc: (method, sourceTris, tangramQuads, activeTris, isFallback) => {
+    cutoutDesc: (method, sourceTris, tangramBands, activeTris, isFallback) => {
       switch (method) {
         case 'tangram': {
           if (isFallback) {
-            return `توی این نما، تانگرام خودکار به کارت کامل ${formatInt(2, 'fa')} مثلثی برمی‌گرده تا هیچ برگی بریده نشه.`;
+            return `توی این نما، تانگرام خودکار به کارت کامل ${isoToken(formatInt(2, 'fa'), 'fa')} مثلثی برمی‌گرده تا هیچ برگی بریده نشه.`;
           }
-          const tris = activeTris ?? tangramQuads * 2;
-          if (tangramQuads === 1) {
-            return `این زاویه ساده‌ست؛ ۱ چهارضلعی (${formatInt(tris, 'fa')} مثلث) کل درخت رو می‌پوشونه و ۲ تای دیگه خودکار حذف شدن.`;
+          const tris = activeTris ?? tangramBands * 2;
+          const trisTok = isoToken(formatInt(tris, 'fa'), 'fa');
+          if (tangramBands === 1) {
+            return `این زاویه ساده‌ست؛ ۱ بخش (${trisTok} مثلث) کل درخت رو می‌پوشونه و ۲ بخش دیگه خودکار حذف شدن.`;
           }
-          if (tangramQuads === 2) {
-            return `برای این زاویه ۲ چهارضلعی (${formatInt(tris, 'fa')} مثلث) کافیه؛ سومی خودکار حذف شده تا هوای اضافی کم بشه.`;
+          if (tangramBands === 2) {
+            return `برای این زاویه ۲ بخش (${trisTok} مثلث) کافیه؛ بخش سوم خودکار حذف شده تا هوای اضافی کم بشه.`;
           }
-          return `برای این زاویه ۳ چهارضلعی تاشو (${formatInt(tris, 'fa')} مثلث) دور تنه و برگ می‌شینه تا هوای اضافی کم بشه.`;
+          return `برای این زاویه ۳ بخش تاشو (${trisTok} مثلث) دور تنه و برگ می‌شینه تا هوای اضافی کم بشه.`;
         }
         case 'far1':
           if (isFallback || (activeTris !== undefined && activeTris >= 2)) {
@@ -404,10 +408,10 @@ const FA_STRINGS: Strings = {
       method === 'mesh'
         ? 'مدل سه‌بعدی واقعی هوای شفافِ هدررفته نداره، اما به‌جاش هزاران مثلث می‌کشه.'
         : 'بخش‌های نارنجی هوای خالیِ دور برگ هستن که کارت گرافیک مجبور می‌شه رنگ کنه و دور بریزه.',
-    cameraReadout: (elDeg, tris, shadedPct, floorPct, tangramQuads) =>
-      tangramQuads !== undefined
-        ? `زاویه ${formatDeg(elDeg, 'fa')}، ${formatInt(tangramQuads, 'fa')} چهارضلعی (${formatInt(tris, 'fa')} مثلث)، فضای رنگ‌شده ${formatPct(shadedPct, 'fa')} (خود درخت ${formatPct(floorPct, 'fa')})`
-        : `زاویه ${formatDeg(elDeg, 'fa')}، ${formatInt(tris, 'fa')} مثلث، فضای رنگ‌شده ${formatPct(shadedPct, 'fa')} (خود درخت ${formatPct(floorPct, 'fa')})`,
+    cameraReadout: (elDeg, tris, shadedPct, floorPct, tangramBands) =>
+      tangramBands !== undefined
+        ? `زاویه ${formatDeg(elDeg, 'fa')}، ${isoToken(formatInt(tangramBands, 'fa'), 'fa')} بخش (${isoToken(formatInt(tris, 'fa'), 'fa')} مثلث)، فضای رنگ‌شده ${formatPct(shadedPct, 'fa')} (خود درخت ${formatPct(floorPct, 'fa')})`
+        : `زاویه ${formatDeg(elDeg, 'fa')}، ${isoToken(formatInt(tris, 'fa'), 'fa')} مثلث، فضای رنگ‌شده ${formatPct(shadedPct, 'fa')} (خود درخت ${formatPct(floorPct, 'fa')})`,
   },
   titleSingle: 'برچسب تاشوی درخت',
   thesisSingle: (sourceTris) =>
@@ -471,7 +475,7 @@ const FA_STRINGS: Strings = {
       const farBytes = getFarLutBytes(currentTangramLutBytes);
       const totalBytes = currentTangramLutBytes + farBytes;
       return [
-        `۱. یه بار می‌سازی: دو ورق عکس ۶۴ نما و جدول‌های برش تانگرام (${formatBytes(currentTangramLutBytes, 'fa')}) و دور (${formatBytes(farBytes, 'fa')}، جمعاً ${formatBytes(totalBytes, 'fa')}) رو می‌گیری؛ توی نماهای ساده یا از بالا خودش به ۱ یا ۲ چهارضلعی (۲ یا ۴ مثلث) جمع می‌شه.`,
+        `۱. یه بار می‌سازی: دو ورق عکس ۶۴ نما و جدول‌های برش تانگرام (${formatBytes(currentTangramLutBytes, 'fa')}) و دور (${formatBytes(farBytes, 'fa')}، جمعاً ${formatBytes(totalBytes, 'fa')}) رو می‌گیری؛ توی نماهای ساده یا از بالا خودش به ۲ تا ۵ مثلث جمع می‌شه.`,
         '۲. در یونیتی (LOD Group، تغییر خودکار با فاصله): مدل سه‌بعدی نزدیک، تانگرام میانی (۲ تا ۶ مثلث) و ۱ مثلثی دور، با AlphaToMask برای ترکیب نرم.',
         '۳. در گودوت: برای تک‌درخت دو MeshInstance3D (تا ۶ و ۱ مثلث) با بازهٔ دید (visibility_range) بذار. در جنگل چون روی کل MultiMeshInstance3D می‌شینه، درخت‌ها رو با فاصله در دو دسته (تا ۶ نزدیک، ۱ دور) بچین و برای ترکیب نرم render_mode alpha_to_coverage بزن.',
       ];
@@ -507,24 +511,40 @@ const FA_STRINGS: Strings = {
       tangramFar1CutoffPx,
       totalOpaquePx,
     ) => {
-      const poses = Math.max(1, Math.round(testedViews / (blendedOnly ? 2 : 4)));
-      const dirPart = !blendedOnly && testedViews === 712 ? '، ۳۸ جهت' : '';
-      const modePart = blendedOnly ? 'با عمق روشن و خاموش و ترکیب نماها' : 'ترکیب و عمق روشن و خاموش';
-      const scope = `${formatInt(testedViews, 'fa')} حالت آزمایش‌شده (${formatInt(poses, 'fa')} زاویه و فاصله${dirPart}، ${modePart}) و ${formatInt(totalOpaquePx, 'fa')} پیکسل درخت`;
+      const modes = blendedOnly ? 2 : 6;
+      const poses = Math.max(1, Math.round(testedViews / modes));
+      const modePart = blendedOnly
+        ? `${isoToken('2', 'fa')} حالت شیدر با ترکیب و عمق`
+        : `${isoToken('6', 'fa')} حالت شیدر با ترکیب، لبهٔ نرم و عمق`;
+      const scope = `${isoToken(formatInt(testedViews, 'fa'), 'fa')} حالت آزمایش‌شده (${isoToken(formatInt(poses, 'fa'), 'fa')} زاویه و فاصله، ${modePart}) و ${isoToken(formatInt(totalOpaquePx, 'fa'), 'fa')} پیکسل درخت`;
       if (tangram6CutoffPx === 0 && tangramFar1CutoffPx === 0) {
         return `توی ${scope}، تانگرام ۲ تا ۶ مثلثی و برش ۱ مثلثی دور صفر پیکسل بریده داشتن:`;
       }
       if (tangram6CutoffPx === 0 && tangramFar1CutoffPx > 0) {
-        return `توی ${scope}، تانگرام ۲ تا ۶ مثلثی صفر پیکسل بریده داشت و برش ۱ مثلثی دور ${formatInt(tangramFar1CutoffPx, 'fa')} پیکسل:`;
+        return `توی ${scope}، تانگرام ۲ تا ۶ مثلثی صفر پیکسل بریده داشت و برش ۱ مثلثی دور ${isoToken(formatInt(tangramFar1CutoffPx, 'fa'), 'fa')} پیکسل:`;
       }
       return `توی ${scope}، پیکسل‌های بریده‌شده برای هر روش:`;
     },
     cutoffTangramLabel: 'تانگرام ۲ تا ۶ مثلث',
     cutoffRow: (label, px) => `${label}: ${formatInt(px, 'fa')} پیکسل بریده`,
+    qualityMargin: (quality) => {
+      const rows = isoToken(formatInt(quality.totalRows, 'fa'), 'fa');
+      const msaa = isoToken(`${quality.verifiedMsaaSamples ?? 4}× MSAA`, 'fa');
+      const minAngle = isoToken(`${formatDecimal(quality.minAngleDeg, 1, 'fa')}°`, 'fa');
+      const gpu = isoToken('GPU', 'fa');
+      const gpuAngle = isoToken(
+        `${formatDecimal(quality.minAngleRuntimeGuardDeg ?? quality.minAngleGuard24Deg, 1, 'fa')}°`,
+        'fa',
+      );
+      const maxAspect = isoToken(`${formatDecimal(quality.maxAspect, 1, 'fa')}×`, 'fa');
+      const slivers = isoToken(formatInt(quality.sliverCount, 'fa'), 'fa');
+      return `شکل روی کارت و حاشیهٔ تأییدشده (${rows} ردیف · ${msaa}): کمترین زاویه ${minAngle} (با حاشیهٔ ${gpu} دست‌کم ${gpuAngle}) · بیشترین کشیدگی ${maxAspect} · ${slivers} مثلث نازک`;
+    },
+    qualityFallback: `حالت پشتیبان ${isoToken(formatInt(2, 'fa'), 'fa')} مثلثی فعاله؛ حاشیه‌های تأییدشدهٔ جدول برش اعمال نمی‌شن.`,
     limitsHeading: 'نکته‌های مهم قبل از استفاده',
     get limits(): [string, string, string] {
       return [
-        `کارت گرافیک گوشه‌های هر چهارضلعی رو از جدول ${formatTangramLutDims(currentTangramLutBytes, 'fa')} (و مثلث دور رو از ${formatFarLutDims(currentTangramLutBytes, 'fa')}) می‌خونه؛ مثلث‌های جمع‌شده با مساحت صفر هم خودکار رد می‌شن.`,
+        `کارت گرافیک گوشه‌های هر بخش رو از جدول ${formatTangramLutDims(currentTangramLutBytes, 'fa')} (و مثلث دور رو از ${formatFarLutDims(currentTangramLutBytes, 'fa')}) می‌خونه؛ مثلث‌های جمع‌شده با مساحت صفر هم خودکار رد می‌شن.`,
         'وقتی درخت‌های جنگل خیلی روی هم بیفتن، لبه‌های شفافِ دور برگ هنوز کمی رنگ‌کردن اضافه دارن؛ تانگرام این فضا رو خیلی کم می‌کنه ولی صفرش نمی‌کنه.',
         'برای اینکه سایهٔ درخت هم دقیقاً هم‌شکل برش تاشو باشه، همین جابه‌جایی گوشه‌ها رو توی بخش رسم سایه هم بذار.',
       ];
@@ -549,10 +569,12 @@ const EN_STRINGS: Strings = {
     card: 'Card',
     mesh: '3D',
   },
-  singleBarName: (method, sourceTris, tangramQuads = 3) => {
+  singleBarName: (method, sourceTris, tangramTris = 6) => {
     switch (method) {
-      case 'tangram':
-        return `Tangram ${formatInt(tangramQuads * 2, 'en')} tris`;
+      case 'tangram': {
+        const triWord = tangramTris === 1 ? 'tri' : 'tris';
+        return `Tangram ${formatInt(tangramTris, 'en')} ${triWord}`;
+      }
       case 'far1':
         return 'Far 1 tri';
       case 'star':
@@ -599,13 +621,14 @@ const EN_STRINGS: Strings = {
     atlasStat: `${GRID_DIM_EN} view grid`,
     wasteTitle: '3. Cutout & Waste',
     wasteTitleMesh: '3. Full 3D Model',
-    wasteStat: (method, tris, pct, tangramQuads) => {
+    wasteStat: (method, tris, pct, tangramBands) => {
       if (method === 'mesh') {
         return `${formatInt(tris, 'en')} tris, ${formatPct(pct, 'en')} tree`;
       }
       if (method === 'tangram') {
-        const quadWord = tangramQuads === 1 ? 'quad' : 'quads';
-        return `${formatInt(tangramQuads, 'en')} ${quadWord} (${formatInt(tris, 'en')} tris), ${formatPct(pct, 'en')} area`;
+        const bandWord = tangramBands === 1 ? 'band' : 'bands';
+        const triWord = tris === 1 ? 'tri' : 'tris';
+        return `${formatInt(tangramBands, 'en')} ${bandWord} (${formatInt(tris, 'en')} ${triWord}), ${formatPct(pct, 'en')} area`;
       }
       const triWord = tris === 1 ? 'tri' : 'tris';
       return `${formatInt(tris, 'en')} ${triWord}, ${formatPct(pct, 'en')} area`;
@@ -617,21 +640,21 @@ const EN_STRINGS: Strings = {
     waste: 'Wasted Sky',
     sheetTitle: 'Live Cutout Analysis',
     atlasDesc: 'The 3D tree is photographed from 64 directions and packed into one 8×8 texture sheet.',
-    cutoutDesc: (method, sourceTris, tangramQuads, activeTris, isFallback) => {
+    cutoutDesc: (method, sourceTris, tangramBands, activeTris, isFallback) => {
       switch (method) {
         case 'tangram': {
           if (isFallback) {
             return `For this view, Tangram falls back safely to a ${formatInt(2, 'en')}-triangle full card so nothing clips.`;
           }
-          const tris = activeTris ?? tangramQuads * 2;
+          const tris = activeTris ?? tangramBands * 2;
           const triWord = tris === 1 ? 'triangle' : 'triangles';
-          if (tangramQuads === 1) {
-            return `This angle is compact: 1 quad (${formatInt(tris, 'en')} ${triWord}) wraps the whole tree while the other 2 quads collapse.`;
+          if (tangramBands === 1) {
+            return `This angle is compact: 1 band (${formatInt(tris, 'en')} ${triWord}) wraps the whole tree while the other 2 bands collapse.`;
           }
-          if (tangramQuads === 2) {
-            return `2 quads (${formatInt(tris, 'en')} ${triWord}) cover this angle while the 3rd quad collapses to keep wasted sky low.`;
+          if (tangramBands === 2) {
+            return `2 bands (${formatInt(tris, 'en')} ${triWord}) cover this angle while the 3rd band collapses to keep wasted sky low.`;
           }
-          return `3 folding quads (${formatInt(tris, 'en')} ${triWord}) wrap the trunk and canopy for this angle to cut wasted sky.`;
+          return `3 folding bands (${formatInt(tris, 'en')} ${triWord}) wrap the trunk and canopy for this angle to cut wasted sky.`;
         }
         case 'far1':
           if (isFallback || (activeTris !== undefined && activeTris >= 2)) {
@@ -658,12 +681,12 @@ const EN_STRINGS: Strings = {
       method === 'mesh'
         ? 'The real 3D mesh has no wasted transparent cutout sky, but draws thousands of triangles instead.'
         : 'Orange pixels are empty sky inside the cutout that the GPU still has to shade and discard.',
-    cameraReadout: (elDeg, tris, shadedPct, floorPct, tangramQuads) => {
-      if (tangramQuads !== undefined) {
-        const quadWord = tangramQuads === 1 ? 'quad' : 'quads';
-        return `Angle ${formatDeg(elDeg, 'en')}, ${formatInt(tangramQuads, 'en')} ${quadWord} (${formatInt(tris, 'en')} tris), shaded area ${formatPct(shadedPct, 'en')} (tree ${formatPct(floorPct, 'en')})`;
-      }
+    cameraReadout: (elDeg, tris, shadedPct, floorPct, tangramBands) => {
       const triWord = tris === 1 ? 'tri' : 'tris';
+      if (tangramBands !== undefined) {
+        const bandWord = tangramBands === 1 ? 'band' : 'bands';
+        return `Angle ${formatDeg(elDeg, 'en')}, ${formatInt(tangramBands, 'en')} ${bandWord} (${formatInt(tris, 'en')} ${triWord}), shaded area ${formatPct(shadedPct, 'en')} (tree ${formatPct(floorPct, 'en')})`;
+      }
       return `Angle ${formatDeg(elDeg, 'en')}, ${formatInt(tris, 'en')} ${triWord}, shaded area ${formatPct(shadedPct, 'en')} (tree ${formatPct(floorPct, 'en')})`;
     },
   },
@@ -732,7 +755,7 @@ const EN_STRINGS: Strings = {
       const farBytes = getFarLutBytes(currentTangramLutBytes);
       const totalBytes = currentTangramLutBytes + farBytes;
       return [
-        `1. Bake once per species: export both 64-view sheets plus the Tangram (${formatBytes(currentTangramLutBytes, 'en')}) and Far 1 (${formatBytes(farBytes, 'en')}) lookup tables (${formatBytes(totalBytes, 'en')} total); simpler or overhead views automatically collapse to 1 or 2 quads (2 or 4 tris).`,
+        `1. Bake once per species: export both 64-view sheets plus the Tangram (${formatBytes(currentTangramLutBytes, 'en')}) and Far 1 (${formatBytes(farBytes, 'en')}) lookup tables (${formatBytes(totalBytes, 'en')} total); simpler or overhead views automatically collapse bands or tips (2–6 tris).`,
         '2. Unity (LOD Group — distance switching): keep the 3D mesh near, 2–6 tri Tangram mid, and 1-tri far, with AlphaToMask for smooth blending.',
         '3. Godot: for one tree, pair two MeshInstance3D nodes (2–6, 1 tri) with visibility_range. For forests, visibility_range is per MultiMeshInstance3D, so split trees by distance into two batches (2–6 near, 1 far) using render_mode alpha_to_coverage for smooth blending.',
       ];
@@ -767,10 +790,12 @@ const EN_STRINGS: Strings = {
       tangramFar1CutoffPx,
       totalOpaquePx,
     ) => {
-      const poses = Math.max(1, Math.round(testedViews / (blendedOnly ? 2 : 4)));
-      const dirPart = !blendedOnly && testedViews === 712 ? ' across 38 directions' : '';
-      const modePart = blendedOnly ? 'blended, parallax off/on' : 'blend and parallax off/on';
-      const scope = `${formatInt(testedViews, 'en')} holdout checks (${formatInt(poses, 'en')} camera poses${dirPart}, ${modePart}; ${formatInt(totalOpaquePx, 'en')} opaque tree pixels)`;
+      const modes = blendedOnly ? 2 : 6;
+      const poses = Math.max(1, Math.round(testedViews / modes));
+      const modePart = blendedOnly
+        ? '2 shader modes: blended, parallax off/on'
+        : '6 shader modes: blend, alpha-to-coverage, parallax';
+      const scope = `${formatInt(testedViews, 'en')} holdout checks (${formatInt(poses, 'en')} camera poses, ${modePart}; ${formatInt(totalOpaquePx, 'en')} opaque tree pixels)`;
       if (tangram6CutoffPx === 0 && tangramFar1CutoffPx === 0) {
         return `Zero cut-off pixels for Tangram 2–6 and Far 1 across ${scope}:`;
       }
@@ -781,11 +806,25 @@ const EN_STRINGS: Strings = {
     },
     cutoffTangramLabel: 'Tangram 2–6 tris',
     cutoffRow: (label, px) => `${label}: ${formatInt(px, 'en')} cut-off px`,
+    qualityMargin: (quality) => {
+      const rows = formatInt(quality.totalRows, 'en');
+      const msaa = `${quality.verifiedMsaaSamples ?? 4}× MSAA`;
+      const minAngle = `${formatDecimal(quality.minAngleDeg, 1, 'en')}°`;
+      const gpuAngle = `${formatDecimal(
+        quality.minAngleRuntimeGuardDeg ?? quality.minAngleGuard24Deg,
+        1,
+        'en',
+      )}°`;
+      const maxAspect = `${formatDecimal(quality.maxAspect, 1, 'en')}×`;
+      const sliverWord = quality.sliverCount === 1 ? 'sliver' : 'slivers';
+      return `Verified on-card shape & ${msaa} margin (${rows} rows): min angle ${minAngle} baked (${gpuAngle} GPU AA) · max aspect ${maxAspect} · ${formatInt(quality.sliverCount, 'en')} ${sliverWord}`;
+    },
+    qualityFallback: '2-triangle fallback active — verified lookup-table margins are not in use.',
     limitsHeading: 'Honest Limits',
     get limits(): [string, string, string] {
-      const shape = currentTangramLutBytes === 1960 ? 'quad' : 'horizontal trapezoid';
+      const shape = currentTangramLutBytes === 1960 ? 'band' : 'horizontal band';
       return [
-        `The GPU vertex shader reads the ${formatTangramLutDims(currentTangramLutBytes, 'en')} table to fold each ${shape} (and ${formatFarLutDims(currentTangramLutBytes, 'en')} for Far 1); collapsed zero-area triangles on 1–2 quad views are skipped.`,
+        `The GPU vertex shader reads the ${formatTangramLutDims(currentTangramLutBytes, 'en')} table to fold each ${shape} (and ${formatFarLutDims(currentTangramLutBytes, 'en')} for Far 1); collapsed zero-area triangles are skipped automatically.`,
         'In dense overlapping forests, transparent margins still cause some overdraw; tight cutouts shrink wasted shading sharply without eliminating overlap.',
         'For cutout-matched shadows in Three.js, Unity, or Godot, share the same vertex folding inside the shadow-caster pass.',
       ];

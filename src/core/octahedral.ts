@@ -42,12 +42,26 @@ export function uprightCardBasis(n: THREE.Vector3) {
   return { forward: n.clone(), right, up: new THREE.Vector3().crossVectors(n, right) };
 }
 
-export function isOverheadPoleTri(triIndex: number): boolean {
-  return triIndex === 48 || triIndex === 49;
+function isHemiBasisVertex(u: number, v: number): boolean {
+  const x = u - v;
+  const z = u + v - CUTOUT_CELLS;
+  const y = CUTOUT_CELLS - Math.abs(x) - Math.abs(z);
+  return y >= 0 && y * y >= 3 * (x * x + z * z);
 }
 
-export function geometryCardBasis(triIndex: number, n: THREE.Vector3) {
-  return isOverheadPoleTri(triIndex) ? hemiOctaBasis(n) : uprightCardBasis(n);
+export function isHemiBasisSubTri(subX: number, subY: number, upper: boolean): boolean {
+  return isHemiBasisVertex(subX, subY) && isHemiBasisVertex(subX + 1, subY + 1)
+    && (upper ? isHemiBasisVertex(subX, subY + 1) : isHemiBasisVertex(subX + 1, subY));
+}
+
+export function isHemiBasisRow(row: number): boolean {
+  if (row < 0 || row >= CUTOUT_UPPER_ROWS) return false;
+  const sub = row % CUTOUT_TRI_COUNT;
+  return isHemiBasisSubTri((sub >> 1) % CUTOUT_CELLS, Math.floor((sub >> 1) / CUTOUT_CELLS), (sub & 1) !== 0);
+}
+
+export function geometryCardBasisForRow(row: number, n: THREE.Vector3): ReturnType<typeof hemiOctaBasis> {
+  return isHemiBasisRow(row) ? hemiOctaBasis(n) : uprightCardBasis(n);
 }
 
 export function selectViewTriangle(dir: THREE.Vector3): ViewSelection {

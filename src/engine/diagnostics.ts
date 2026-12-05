@@ -1,12 +1,13 @@
 import type { Vector3 } from 'three';
-import { hemiOctaBasis, isOverheadPoleTri, octUVToDir, uprightCardBasis } from '../core/octahedral';
+import { decodeTangramTriangles, type CutoutTriangle } from '../core/cutout-layout';
+import { hemiOctaBasis, isHemiBasisRow, octUVToDir, uprightCardBasis } from '../core/octahedral';
 import {
-  ALPHA_CUTOFF, ATLAS_CELLS, ATLAS_GRID, ATLAS_SIZE, MAX_PARALLAX_SHIFT,
+  A2C_ALPHA_MIN, ALPHA_CUTOFF, ATLAS_CELLS, ATLAS_GRID, ATLAS_SIZE, CUTOUT_LUT_WIDTH, MAX_PARALLAX_SHIFT,
   TILE_GUTTER, TILE_SIZE, type EngineController, type EngineState, type LanguageId, type ThemeId, type TreeAsset, type ViewSelection,
 } from '../core/types';
 
 type Point = [number, number];
-type Triangle = [Point, Point, Point];
+type Triangle = CutoutTriangle;
 export type DiagnosticCanvases = Parameters<EngineController['attachDiagnostics']>[0];
 
 const atlasOverviews = new WeakMap<TreeAsset, HTMLCanvasElement>();
@@ -17,6 +18,10 @@ const diagnosticColors = {
 
 function cutoutTriangles(asset: TreeAsset, index: number, method: EngineState['singleMethod']): Triangle[] {
   if (method === 'mesh') return [];
+  if (method === 'tangram' && asset.cutoutRows[index].valid) {
+    const bytes = asset.cutoutLut.image.data as Uint8Array;
+    return decodeTangramTriangles(bytes.subarray(index * CUTOUT_LUT_WIDTH * 4));
+  }
   return asset.cutoutRows[index].shapes[method].flatMap(([a, b, c, d]): Triangle[] =>
     d ? [[a, b, c], [a, c, d]] : [[a, b, c]]);
 }
@@ -181,7 +186,7 @@ function drawReference(
           b += bilinear(bytes, pixel + 2, stride, fx, fy) * coverage;
         }
       }
-      const t = Math.max(0, Math.min(1, (a - 0.37) / (0.63 - 0.37)));
+      const t = Math.max(0, Math.min(1, (a - A2C_ALPHA_MIN) / (0.63 - A2C_ALPHA_MIN)));
       const alpha = state.blend && msaa ? Math.round(255 * t * t * (3 - 2 * t)) : a >= ALPHA_CUTOFF ? 255 : 0;
       if (!alpha) continue;
       visible += alpha / 255;
@@ -266,7 +271,7 @@ export function createDiagnostics(canvases: DiagnosticCanvases) {
       if (!n.lengthSq()) n.set(0, 0, 1);
       const upright = uprightCardBasis(n);
       let triangles = cutoutTriangles(asset, row, method);
-      if (triangles.length && method !== 'card' && asset.cutoutRows[row].valid && isOverheadPoleTri(view.triIndex)) {
+      if (triangles.length && method !== 'card' && asset.cutoutRows[row].valid && isHemiBasisRow(row)) {
         const { right, up } = hemiOctaBasis(n);
         const xx = right.dot(upright.right), xy = up.dot(upright.right);
         const yx = right.dot(upright.up), yy = up.dot(upright.up);

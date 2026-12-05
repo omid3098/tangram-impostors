@@ -1,11 +1,12 @@
 import * as THREE from 'three';
 import {
-  ALPHA_CUTOFF, ATLAS_CELLS, ATLAS_GRID, CUTOUT_CELLS, CUTOUT_FAR, CUTOUT_HORIZON_TIER_ROWS, CUTOUT_MIN_SIN,
-  CUTOUT_NEAR, CUTOUT_SEAM_PAD, CUTOUT_TRI_COUNT, CUTOUT_UPPER_ROWS, CUTOUT_VIEW_EPSILON, MAX_PARALLAX_SHIFT, STAR_RADIUS_UV, STAR_RAYS, STRIPS_ROWS,
+  A2C_ALPHA_MIN, ALPHA_CUTOFF, ATLAS_CELLS, ATLAS_GRID, CUTOUT_CELLS, CUTOUT_FAR, CUTOUT_HORIZON_TIER_ROWS, CUTOUT_MIN_SIN,
+  CUTOUT_NEAR, CUTOUT_SEAM_PAD, CUTOUT_TRI_COUNT, CUTOUT_UPPER_ROWS, CUTOUT_VIEW_EPSILON, MAX_CERTIFIED_CARD_GUARD,
+  MAX_PARALLAX_SHIFT, STAR_RADIUS_UV, STAR_RAYS, STRIPS_ROWS,
   TANGRAM_BAND_MAX, TANGRAM_BAND_MIN, TANGRAM_FAR_MAX, TANGRAM_FAR_MIN,
   TILE_GUTTER, TILE_SIZE, type SingleMethodId, type ThemeId, type TreeAsset,
 } from '../core/types';
-import { FAR_OFFSET, STAR_OFFSET, STRIPS_OFFSET } from '../core/cutout-layout';
+import { FAR_OFFSET, msaaSampleGuard, STAR_OFFSET, STRIPS_OFFSET } from '../core/cutout-layout';
 
 export type ImpostorMethod = Exclude<SingleMethodId, 'mesh'>;
 
@@ -98,7 +99,13 @@ uniform float uTreeRadius;
 uniform vec3 uViewPosition;
 uniform vec3 uShadowLightDir;
 #ifdef MSAA_GUARD
-  uniform float uSampleGuard;
+  #if defined(SCENE_CARD_GUARD) && defined(USE_INSTANCING)
+    in float aCardGuard;
+  #elif defined(SCENE_CARD_GUARD)
+    uniform float uCardGuard;
+  #else
+    uniform float uSampleGuard;
+  #endif
 #endif
 const float PI = 3.141592653589793;
 const float BAND_MIN = ${TANGRAM_BAND_MIN};
@@ -177,33 +184,70 @@ vec4 lookup(int column, int row) {
   return vec4(texelFetch(uCutoutLut, ivec2(column, row), 0)) * (1.0 / 255.0);
 }
 
+bool isHemiVertex(ivec2 v) {
+  int x = v.x - v.y;
+  int z = v.x + v.y - ${CUTOUT_CELLS};
+  int y = ${CUTOUT_CELLS} - abs(x) - abs(z);
+  return y >= 0 && y * y >= 3 * (x * x + z * z);
+}
+
+bool isHemiBasisSubTri(ivec2 subCell, bool upper) {
+  ivec2 v0 = subCell;
+  ivec2 v1 = subCell + (upper ? ivec2(1, 1) : ivec2(1, 0));
+  ivec2 v2 = subCell + (upper ? ivec2(0, 1) : ivec2(1, 1));
+  return isHemiVertex(v0) && isHemiVertex(v1) && isHemiVertex(v2);
+}
+
+vec2 miterOffset(vec2 uv, vec2 prev, vec2 next, float pad) {
+  vec2 a = normalize(uv - prev);
+  vec2 b = normalize(next - uv);
+  vec2 normalSum = a + b;
+  return pad * vec2(normalSum.y, -normalSum.x) / (1.0 + dot(a, b));
+}
+
 vec2 cutoutUV(int cutoutRow, bool pole, float guard, out bool certified) {
   certified = true;
   #ifdef TANGRAM
     int patchIndex = int(aPatchCorner.x);
     int corner = int(aPatchCorner.y);
-    vec4 y = lookup(0, cutoutRow);
-    certified = y.w > 0.0;
+    uvec4 rawY = texelFetch(uCutoutLut, ivec2(0, cutoutRow), 0);
+    certified = rawY.w > 0u;
     if (!certified) return fallbackUV();
-    y = y * BAND_RANGE + BAND_MIN;
-    vec4 ends = lookup(patchIndex + 1, cutoutRow) * BAND_RANGE + BAND_MIN;
-    float height = y[patchIndex + 1] - y[patchIndex];
-    if (height <= 0.0 || (ends.x == ends.y && ends.z == ends.w)) return vec2(0.0);
+    uvec4 rawEnds = texelFetch(uCutoutLut, ivec2(patchIndex + 1, cutoutRow), 0);
+    uint y0Code = rawY[patchIndex];
+    uint y1Code = rawY[patchIndex + 1];
+    bool bottomApex = rawEnds.x == rawEnds.y;
+    bool topApex = rawEnds.z == rawEnds.w;
+    if (y1Code <= y0Code || (bottomApex && topApex)) return vec2(0.0);
+    const float bandScale = BAND_RANGE / 255.0;
+    float y0 = float(y0Code) * bandScale + BAND_MIN;
+    float y1 = float(y1Code) * bandScale + BAND_MIN;
+    vec4 ends = vec4(rawEnds) * bandScale + BAND_MIN;
+    // Let adjacent edges overlap across subpixel rasterizer rounding at T-junctions.
+    float pad = max(${CUTOUT_SEAM_PAD}, guard);
+    if (bottomApex || topApex) {
+      vec2 p0 = vec2(ends.x, y0);
+      vec2 p1 = bottomApex ? vec2(ends.w, y1) : vec2(ends.y, y0);
+      vec2 p2 = vec2(ends.z, y1);
+      // Both copies of an apex use the same neighbors, even with the sample guard.
+      int vertex = bottomApex ? max(0, corner - 1) : min(corner, 2);
+      vec2 uv = vertex == 0 ? p0 : (vertex == 1 ? p1 : p2);
+      vec2 prev = vertex == 0 ? p2 : (vertex == 1 ? p0 : p1);
+      vec2 next = vertex == 0 ? p1 : (vertex == 1 ? p2 : p0);
+      return uv + miterOffset(uv, prev, next, pad);
+    }
+    if (rawEnds.z + rawEnds.w > rawEnds.x + rawEnds.y) corner = (corner + 1) & 3;
     bool top = corner >= 2;
     vec2 edge = top ? ends.zw : ends.xy;
     vec2 opposite = top ? ends.xy : ends.zw;
-    // Let adjacent edges overlap across subpixel rasterizer rounding at T-junctions.
-    float pad = max(${CUTOUT_SEAM_PAD}, guard);
+    vec2 slope = (edge - opposite) / (y1 - y0);
+    edge += slope * pad;
     #ifdef MSAA_GUARD
-      vec2 slope = (edge - opposite) / height;
-      edge += slope * pad;
       edge += vec2(-1.0, 1.0) * guard * sqrt(1.0 + slope * slope);
-    #else
-      edge += (edge - opposite) * (pad / height);
     #endif
     float midpoint = 0.5 * (edge.x + edge.y);
     return vec2((corner == 1 || corner == 2) ? max(edge.y, midpoint) : min(edge.x, midpoint),
-      y[patchIndex + int(top)] + (top ? pad : -pad));
+      top ? y1 + pad : y0 - pad);
   #elif defined(FAR)
     vec4 last = lookup(${FAR_OFFSET + 1}, cutoutRow);
     certified = last.z > 0.0;
@@ -216,10 +260,7 @@ vec2 cutoutUV(int cutoutRow, bool pole, float guard, out bool certified) {
     #ifdef MSAA_GUARD
       vec2 prev = aCorner == 0.0 ? last.xy : (aCorner == 1.0 ? ab.xy : ab.zw);
       vec2 next = aCorner == 0.0 ? ab.zw : (aCorner == 1.0 ? last.xy : ab.xy);
-      vec2 a = normalize(uv - prev);
-      vec2 b = normalize(next - uv);
-      vec2 normalSum = a + b;
-      return uv * FAR_RANGE + FAR_MIN + guard * vec2(normalSum.y, -normalSum.x) / (1.0 + dot(a, b));
+      return uv * FAR_RANGE + FAR_MIN + miterOffset(uv, prev, next, guard);
     #else
       return uv * FAR_RANGE + FAR_MIN;
     #endif
@@ -310,8 +351,6 @@ void main() {
       upper = (edge == 2 && scaled < float(${CUTOUT_CELLS}) * hSum) || (edge == 3 && scaled > 0.0);
     }
   #endif
-  int triIdx = (cell.y * ${ATLAS_CELLS} + cell.x) * 2 + (upper ? 1 : 0);
-
   #ifdef WIREFRAME
     vBarycentric = aBarycentric;
   #endif
@@ -334,7 +373,8 @@ void main() {
     vec2 subGrid = 2.0 * g;
     ivec2 subCell = min(ivec2(floor(subGrid)), ivec2(${CUTOUT_CELLS - 1}));
     vec2 subF = subGrid - vec2(subCell);
-    int row = 2 * (subCell.y * ${CUTOUT_CELLS} + subCell.x) + int(subF.x < subF.y);
+    bool subUpper = subF.x < subF.y;
+    int row = 2 * (subCell.y * ${CUTOUT_CELLS} + subCell.x) + int(subUpper);
     bool fallback = localView.y < 0.0;
     #ifndef DEPTH_PASS
       float radiusScaled = scaleSquared * uTreeRadius;
@@ -348,20 +388,25 @@ void main() {
         row += ${CUTOUT_TRI_COUNT};
       }
     #endif
-    bool pole = triIdx == 48 || triIdx == 49;
+    bool pole = !fallback && localView.y >= 0.0 && isHemiBasisSubTri(subCell, subUpper);
     bool certified = false;
     float guard = 0.0;
     #ifdef MSAA_GUARD
-      // The atlas is evaluated at the pixel center, but MSAA covers off-center samples.
-      // Bound their displacement in the card plane using the farthest corner's clip W.
-      float invExtent = inversesqrt(scaleSquared) / uCardHalfExtent;
-      float isPerspective = -projectionMatrix[2].w;
-      float farW = clipFromTree[3].w + abs(clipRight.w) + abs(clipUp.w);
-      float extentLocal = scaleSquared * uCardHalfExtent;
-      // The upright card sees the horizontal component of a below-horizon eye.
-      float cardDistanceSquared = localView.y < 0.0 ? dot(localView.xz, localView.xz) : distanceSquared;
-      float planeTilt = 1.0 + isPerspective * extentLocal * extentLocal / max(cardDistanceSquared, 1e-8);
-      guard = uSampleGuard * farW * invExtent * planeTilt;
+      #if defined(SCENE_CARD_GUARD) && defined(USE_INSTANCING)
+        guard = aCardGuard;
+      #elif defined(SCENE_CARD_GUARD)
+        guard = uCardGuard;
+      #else
+        // Bound off-center MSAA sample displacement using the farthest corner's clip W.
+        float invExtent = inversesqrt(scaleSquared) / uCardHalfExtent;
+        float isPerspective = -projectionMatrix[2].w;
+        float farW = clipFromTree[3].w + abs(clipRight.w) + abs(clipUp.w);
+        float extentLocal = scaleSquared * uCardHalfExtent;
+        float cardDistanceSquared = localView.y < 0.0 ? dot(localView.xz, localView.xz) : distanceSquared;
+        float planeTilt = 1.0 + isPerspective * extentLocal * extentLocal / max(cardDistanceSquared, 1e-8);
+        guard = uSampleGuard * farW * invExtent * planeTilt;
+      #endif
+      fallback = fallback || guard > ${MAX_CERTIFIED_CARD_GUARD};
     #endif
     uv = fallback ? fallbackUV() : cutoutUV(row, pole, guard, certified);
     if (certified && pole) viewBasis(viewDir, right, up);
@@ -483,7 +528,7 @@ vec4 coveredSample(vec3 card, out vec3 normal) {
   #ifdef DEPTH_PASS
     if (color.a < ${ALPHA_CUTOFF.toFixed(2)}) discard;
   #else
-    if (color.a < (uBlend && uAlphaToCoverage ? 0.01 : ${ALPHA_CUTOFF.toFixed(2)})) discard;
+    if (color.a < (uBlend && uAlphaToCoverage ? ${A2C_ALPHA_MIN.toFixed(2)} : ${ALPHA_CUTOFF.toFixed(2)})) discard;
     color.rgb /= color.a;
     normal /= color.a;
   #endif
@@ -513,7 +558,7 @@ void main() {
   color = mix(color, uLodTint, max(uLodTint.r, max(uLodTint.g, uLodTint.b)) > 0.0 ? 0.52 : 0.0);
   float fog = smoothstep(uFogRange.x, uFogRange.y, vFogDepth);
   outColor = linearToOutputTexel(vec4(mix(color, uFogColor, fog), 1.0));
-  if (uBlend && uAlphaToCoverage) outColor.a = smoothstep(0.37, 0.63, albedo.a);
+  if (uBlend && uAlphaToCoverage) outColor.a = smoothstep(${A2C_ALPHA_MIN.toFixed(2)}, 0.63, albedo.a);
 }
 `;
 
@@ -566,22 +611,32 @@ export function createImpostorUniforms(asset: TreeAsset, viewPosition: THREE.Vec
 
 type ImpostorUniforms = ReturnType<typeof createImpostorUniforms>;
 
-export function createImpostorMaterial(method: ImpostorMethod, uniforms: ImpostorUniforms): THREE.ShaderMaterial {
+export function createImpostorMaterial(method: ImpostorMethod, uniforms: ImpostorUniforms,
+  defaultFramebufferSamples?: number, sceneCardGuard?: { value: number }): THREE.ShaderMaterial {
   const viewport = new THREE.Vector4();
   const sampleGuard = { value: 0 };
   const guard = method !== 'card' && uniforms.uAlphaToCoverage.value;
   const material = new THREE.ShaderMaterial({
-    glslVersion: THREE.GLSL3, uniforms: { ...uniforms, uViewport: { value: viewport }, uSampleGuard: sampleGuard },
+    glslVersion: THREE.GLSL3, uniforms: {
+      ...uniforms, uViewport: { value: viewport }, uSampleGuard: sampleGuard,
+      ...(sceneCardGuard ? { uCardGuard: sceneCardGuard } : {}),
+    },
     vertexShader: cutoutVertexShader, fragmentShader, side: THREE.DoubleSide,
     alphaToCoverage: uniforms.uAlphaToCoverage.value,
-    defines: { [methodDefines[method]]: 1, ...(guard ? { MSAA_GUARD: 1 } : {}) },
+    defines: {
+      [methodDefines[method]]: 1, ...(guard ? { MSAA_GUARD: 1 } : {}),
+      ...(sceneCardGuard ? { SCENE_CARD_GUARD: 1 } : {}),
+    },
   });
   material.onBeforeRender = (renderer, _scene, camera) => {
     renderer.getCurrentViewport(viewport);
-    if (guard) {
-      const projection = camera.projectionMatrix.elements;
-      // The farthest standard 4x sample is sqrt(10)/8 pixels from the center.
-      sampleGuard.value = 0.405 / Math.min(viewport.z * projection[0], viewport.w * projection[5]);
+    if (guard && !sceneCardGuard) {
+      let samples = defaultFramebufferSamples;
+      if (samples === undefined || renderer.getRenderTarget()) {
+        const gl = renderer.getContext();
+        samples = gl.getParameter(gl.SAMPLES) as number;
+      }
+      sampleGuard.value = msaaSampleGuard(samples, viewport.z, viewport.w, camera.projectionMatrix.elements);
     }
     material.uniformsNeedUpdate = true;
   };
@@ -602,7 +657,8 @@ export function createImpostorDepthMaterial(method: ImpostorMethod, uniforms: Im
   return material;
 }
 
-export function createImpostorWireframe(method: ImpostorMethod, source: THREE.BufferGeometry, uniforms: ImpostorUniforms) {
+export function createImpostorWireframe(method: ImpostorMethod, source: THREE.BufferGeometry, uniforms: ImpostorUniforms,
+  sceneCardGuard: { value: number }) {
   const wireGeometry = source.toNonIndexed();
   wireGeometry.boundingBox = source.boundingBox!.clone();
   wireGeometry.boundingSphere = source.boundingSphere!.clone();
@@ -613,9 +669,12 @@ export function createImpostorWireframe(method: ImpostorMethod, source: THREE.Bu
     glslVersion: THREE.GLSL3, vertexShader: cutoutVertexShader, fragmentShader: wireframeShader, side: THREE.DoubleSide,
     uniforms: {
       ...uniforms, uWireColor: { value: new THREE.Color(WIREFRAME_COLORS.dark[method]) },
-      uWireOpacity: { value: 1 },
+      uWireOpacity: { value: 1 }, uCardGuard: sceneCardGuard,
     },
-    defines: { [methodDefines[method]]: 1, WIREFRAME: 1 },
+    defines: {
+      [methodDefines[method]]: 1, WIREFRAME: 1, SCENE_CARD_GUARD: 1,
+      ...(method !== 'card' && uniforms.uAlphaToCoverage.value ? { MSAA_GUARD: 1 } : {}),
+    },
     transparent: true, forceSinglePass: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
   }));
   wire.renderOrder = 1;

@@ -1,11 +1,11 @@
 import * as THREE from 'three';
 import { bakedCutouts } from './baked-cutouts';
 import { decodeShapes, FALLBACK_SHAPES, FAR_OFFSET, polygonArea, STAR_OFFSET, STRIPS_OFFSET, validateAtlasCertificate } from './cutout-layout';
-import { bakeOctahedralAtlases, cutoutRowAt, cutoutRowView, isOverheadPoleTri, selectViewTriangle } from './octahedral';
+import { bakeOctahedralAtlases, cutoutRowAt, cutoutRowView, isHemiBasisRow, selectViewTriangle } from './octahedral';
 import {
   ATLAS_GRID, ATLAS_SIZE, CUTOUT_FALLBACK, CUTOUT_HORIZON_TIER_ROWS, CUTOUT_LUT_WIDTH,
   CUTOUT_ROW_COUNT, CUTOUT_TRI_COUNT, CUTOUT_UPPER_ROWS, TILE_SIZE,
-  type CutoutShapes, type EngineSnapshot, type SpeciesId, type TreeAsset,
+  type CutoutShapes, type EngineSnapshot, type SpeciesId, type TangramQualitySummary, type TreeAsset,
 } from './types';
 
 const TAU = 2 * Math.PI;
@@ -77,10 +77,10 @@ async function bakeCutoutsAndVerify(species: SpeciesId, albedo: Uint8Array, dept
     const viewRow = i < CUTOUT_UPPER_ROWS ? i % CUTOUT_TRI_COUNT
       : CUTOUT_UPPER_ROWS + (i - CUTOUT_UPPER_ROWS) % CUTOUT_HORIZON_TIER_ROWS;
     const view = views[viewRow] ??= cutoutRowView(viewRow);
-    const valid = view.frameIndices.every((tile, j) =>
-      (i >= CUTOUT_UPPER_ROWS && view.weights[j] === 0) || validTiles?.[tile] === 1);
     const offset = i * CUTOUT_LUT_WIDTH * 4;
     const data = bytes.subarray(offset, offset + CUTOUT_LUT_WIDTH * 4);
+    const valid = data[3] > 0 && view.frameIndices.every((tile, j) =>
+      (i >= CUTOUT_UPPER_ROWS && view.weights[j] === 0) || validTiles?.[tile] === 1);
     // Invalid rows can be recognized by each method's first fetch.
     if (!valid) {
       data[3] = 0;
@@ -88,7 +88,7 @@ async function bakeCutoutsAndVerify(species: SpeciesId, albedo: Uint8Array, dept
     }
     data[4 * (FAR_OFFSET + 1) + 2] = Number(valid);
     data[4 * (STAR_OFFSET + 4) + 2] = Number(valid);
-    const shapes = valid ? decodeShapes(data, isOverheadPoleTri(view.triIndex)) : FALLBACK_SHAPES;
+    const shapes = valid ? decodeShapes(data, isHemiBasisRow(i)) : FALLBACK_SHAPES;
     const fill = view.frameIndices.reduce((sum, tile, j) => sum + tileFill[tile] * view.weights[j], 0);
     cutoutRows.push({ valid, shapes, area: areaOf(shapes, 100 * fill / (TILE_SIZE / 4) ** 2) });
   }
@@ -109,6 +109,7 @@ async function bakeCutoutsAndVerify(species: SpeciesId, albedo: Uint8Array, dept
     cutoutRows, cutoutDecodeMs, cutoutInitMs: performance.now() - start, elevationCurve,
     meanAreaPct: average(cutoutRows.slice(0, CUTOUT_TRI_COUNT).map(row => row.area)),
     coverage: { ...baked.coverage, blendedOnly: false },
+    tangramQuality: (baked as { quality?: TangramQualitySummary }).quality,
   };
 }
 

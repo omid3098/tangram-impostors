@@ -361,6 +361,8 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
   const heldStageNavKeys = new Set<string>();
   let lastState: EngineState | null = null;
   let lastTangramActiveQuads: 1 | 2 | 3 | null = null;
+  let lastTangramActiveTriangles: number | null = null;
+  let lastTangramFallbackActive: boolean | null = null;
   let lastActiveTriangles: number | null = null;
   let lastBenchSignature = '';
   let lastBenchmarkReport: BenchmarkReport | null = null;
@@ -1323,6 +1325,8 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
     const { state } = snapshot;
     lastState = { ...state };
     lastTangramActiveQuads = snapshot.tangramActiveQuads;
+    lastTangramActiveTriangles = snapshot.tangramActiveTriangles;
+    lastTangramFallbackActive = snapshot.tangramFallbackActive;
     lastActiveTriangles = snapshot.activeTriangles;
     lastBenchSignature = getBenchSignature(snapshot);
     lastBenchmarkReport = snapshot.benchmarkReport;
@@ -1518,12 +1522,14 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
     setTextIfChanged(stepAtlasStat, t.steps.atlasStat);
 
     const activeShadedPct = getShadedPctForSingle(snapshot, state.singleMethod);
+    const stepActiveTris =
+      state.singleMethod === 'tangram' ? snapshot.tangramActiveTriangles : snapshot.activeTriangles;
     setTextIfChanged(stepWasteTitle, isMeshActive ? t.steps.wasteTitleMesh : t.steps.wasteTitle);
     setTextIfChanged(
       stepWasteStat,
       t.steps.wasteStat(
         state.singleMethod,
-        snapshot.activeTriangles,
+        stepActiveTris,
         activeShadedPct,
         snapshot.tangramActiveQuads,
       ),
@@ -1559,7 +1565,7 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
         refs.btn.tabIndex = active ? 0 : -1;
         setTextIfChanged(
           refs.name,
-          t.singleBarName(method, snapshot.sourceTriangleCount, snapshot.tangramActiveQuads),
+          t.singleBarName(method, snapshot.sourceTriangleCount, snapshot.tangramActiveTriangles),
         );
         setTextIfChanged(refs.metric, formatPct(rawPct, lang));
         refs.fill.style.width = `${fillPct.toFixed(1)}%`;
@@ -1638,6 +1644,8 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
       || snapshot.benchmarkReport !== lastBenchmarkReport;
     const stateChanged = hasEngineStateChanged(lastState, snapshot.state);
     const quadsChanged = snapshot.tangramActiveQuads !== lastTangramActiveQuads;
+    const tangramTrisChanged = snapshot.tangramActiveTriangles !== lastTangramActiveTriangles;
+    const fallbackChanged = snapshot.tangramFallbackActive !== lastTangramFallbackActive;
 
     const immediateUpdate =
       pointerDownOnStage
@@ -1648,7 +1656,9 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
       || (snapshot.state.sceneMode === 'single'
         && (snapshot.state.singleMethod === 'strips' || snapshot.state.singleMethod === 'far1')
         && snapshot.activeTriangles !== lastActiveTriangles)
-      || quadsChanged;
+      || quadsChanged
+      || tangramTrisChanged
+      || fallbackChanged;
 
     if (immediateUpdate) {
       lastPassiveRenderAt = now;

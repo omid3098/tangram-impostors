@@ -144,6 +144,10 @@ export function createSheets(options: {
   cutoffStrips.className = 'cutoff-pill';
   cutoffGrid.append(cutoffTangram, cutoffFar, cutoffStar, cutoffStrips);
 
+  const qualityMarginEl = document.createElement('p');
+  qualityMarginEl.className = 'quality-margin-bar tabular';
+  qualityMarginEl.hidden = true;
+
   const limitsSection = document.createElement('section');
   limitsSection.className = 'sheet-section';
   const limitsTitle = document.createElement('h3');
@@ -158,7 +162,7 @@ export function createSheets(options: {
   });
   limitsSection.append(limitsTitle, limitsList);
 
-  coverageSection.append(coverageTitle, coverageLead, cutoffGrid);
+  coverageSection.append(coverageTitle, coverageLead, cutoffGrid, qualityMarginEl);
   pipelinePanel.append(pipeIntro, stepsSection, assetsSection, coverageSection, limitsSection);
 
   // --- Diagnostics content container (compact horizontal rows on BOTH desktop & phone) ---
@@ -284,7 +288,7 @@ export function createSheets(options: {
     setTextIfChanged(
       coverageLead,
       t.pipeline.coverageLead(
-        cov?.testedViews ?? 712,
+        cov?.testedViews ?? 6324,
         cov?.blendedOnly ?? false,
         tangram6Cut,
         far1Cut,
@@ -309,6 +313,20 @@ export function createSheets(options: {
       t.pipeline.cutoffRow(t.singleBarName('strips', sourceTris), cov?.strips16CutoffPx ?? 0),
     );
 
+    if (snap?.tangramFallbackActive) {
+      qualityMarginEl.hidden = false;
+      qualityMarginEl.classList.remove('is-accent');
+      setTextIfChanged(qualityMarginEl, t.pipeline.qualityFallback);
+    } else {
+      const quality = snap?.tangramQuality;
+      const hasQuality = Boolean(quality && quality.totalRows > 0);
+      qualityMarginEl.hidden = !hasQuality;
+      if (quality && hasQuality) {
+        qualityMarginEl.classList.toggle('is-accent', quality.sliverCount === 0);
+        setTextIfChanged(qualityMarginEl, t.pipeline.qualityMargin(quality));
+      }
+    }
+
     setTextIfChanged(limitsTitle, t.pipeline.limitsHeading);
     t.pipeline.limits.forEach((line, idx) => {
       const item = limitItems[idx];
@@ -318,6 +336,10 @@ export function createSheets(options: {
     // Diagnostics sheet copy & live method-aware readout
     const methodKey = snap?.state.singleMethod ?? 'tangram';
     const tangramQuads = snap?.tangramActiveQuads ?? 3;
+    const methodActiveTris =
+      methodKey === 'tangram'
+        ? (snap?.tangramActiveTriangles ?? snap?.activeTriangles)
+        : snap?.activeTriangles;
     setTextIfChanged(diagAtlasRow.title, t.diagnostics.atlas);
     setTextIfChanged(diagCutoutRow.title, t.diagnostics.cutout);
     setTextIfChanged(diagWasteRow.title, t.diagnostics.waste);
@@ -329,7 +351,7 @@ export function createSheets(options: {
         methodKey,
         sourceTris,
         tangramQuads,
-        snap?.activeTriangles,
+        methodActiveTris,
         snap?.cutoutFallback,
       ),
     );
@@ -352,7 +374,7 @@ export function createSheets(options: {
         diagReadout,
         t.diagnostics.cameraReadout(
           snap.view.elevationDeg,
-          snap.activeTriangles,
+          methodActiveTris ?? snap.activeTriangles,
           activePct,
           snap.currentShadedPct.treeFill,
           methodKey === 'tangram' ? tangramQuads : undefined,
