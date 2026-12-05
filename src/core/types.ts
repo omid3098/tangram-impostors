@@ -21,12 +21,21 @@ export type ThemeId = 'dark' | 'light';
 export const ATLAS_GRID = 8; // 8 x 8 = 64 baked views
 export const ATLAS_CELLS = ATLAS_GRID - 1; // 7 x 7 = 49 cells
 export const VIEW_TRI_COUNT = ATLAS_CELLS * ATLAS_CELLS * 2; // 98 barycentric view triangles
-export const CUTOUT_CELLS = ATLAS_CELLS * 2;
-export const CUTOUT_TRI_COUNT = CUTOUT_CELLS ** 2 * 2;
+export const LEGACY_CUTOUT_CELLS = ATLAS_CELLS * 2;
+export const CUTOUT_TRI_COUNT = LEGACY_CUTOUT_CELLS ** 2 * 2;
 export const CUTOUT_UPPER_ROWS = CUTOUT_TRI_COUNT * 2;
-export const CUTOUT_HORIZON_TIER_ROWS = CUTOUT_CELLS * 4;
+export const CUTOUT_HORIZON_TIER_ROWS = LEGACY_CUTOUT_CELLS * 4;
 export const CUTOUT_HORIZON_ROWS = CUTOUT_HORIZON_TIER_ROWS * 2;
-export const CUTOUT_ROW_COUNT = CUTOUT_UPPER_ROWS + CUTOUT_HORIZON_ROWS;
+export const LEGACY_TOTAL_ROWS = CUTOUT_UPPER_ROWS + CUTOUT_HORIZON_ROWS;
+export const CUTOUT_ROW_COUNT = LEGACY_TOTAL_ROWS;
+export const CUTOUT_SUBDIV = 4;
+export const CUTOUT_CELLS = ATLAS_CELLS * CUTOUT_SUBDIV;
+export const TANGRAM_UPPER_ROWS_PER_TIER = CUTOUT_CELLS ** 2 * 2;
+export const TANGRAM_HORIZON_ROWS_PER_TIER = CUTOUT_CELLS * 4;
+export const TANGRAM_ROWS_PER_TIER = TANGRAM_UPPER_ROWS_PER_TIER + TANGRAM_HORIZON_ROWS_PER_TIER;
+export const TANGRAM_TIERS = 2;
+export const TANGRAM_UPPER_ROWS = TANGRAM_UPPER_ROWS_PER_TIER * TANGRAM_TIERS;
+export const TANGRAM_TOTAL_ROWS = TANGRAM_ROWS_PER_TIER * TANGRAM_TIERS;
 export const CUTOUT_NEAR = 2.35;
 export const CUTOUT_FAR = 6;
 export const CUTOUT_FALLBACK = CUTOUT_ROW_COUNT;
@@ -42,10 +51,19 @@ export const MAX_PARALLAX_SHIFT = 0.18; // bounded parallax UV offset in tile sp
 
 export type ForestElevationPreset = 8 | 45 | 85;
 
-/** Each lookup row has four trapezoid, two far, four strip, and five star texels. */
-export const TANGRAM_LUT_WIDTH = 4;
-export const FAR_LUT_WIDTH = 2;
+/** Each v2 baked row has four Tangram, two far, four strip, and five star texels. */
+export const V2_TANGRAM_LUT_WIDTH = 4;
 export const CUTOUT_LUT_WIDTH = 15;
+export const TANGRAM_LUT_WIDTH = 5;
+export const TANGRAM_BYTES_PER_ROW = TANGRAM_LUT_WIDTH * 4;
+export const TANGRAM_TEX_ROWS_PER_SCANLINE = 128;
+export const TANGRAM_TEX_WIDTH = TANGRAM_LUT_WIDTH * TANGRAM_TEX_ROWS_PER_SCANLINE;
+export const TANGRAM_TEX_HEIGHT = Math.ceil(TANGRAM_TOTAL_ROWS / TANGRAM_TEX_ROWS_PER_SCANLINE);
+export const TANGRAM_INVALID_WORD = 0xffffffff;
+export const FAR_LUT_WIDTH = 2;
+export const FAR_BYTES_PER_ROW = FAR_LUT_WIDTH * 4;
+export const TANGRAM_COORD_MIN = -0.25;
+export const TANGRAM_COORD_STEP = 1 / 170;
 export const TANGRAM_BAND_MIN = -0.25;
 export const TANGRAM_BAND_MAX = 1.25;
 export const TANGRAM_FAR_MIN = -1.25;
@@ -62,10 +80,44 @@ export const STRIPS_ROWS = 8;
 /** Star LUT: width=5 RGBA8 texels x height=98 rows = 1,960 bytes (16 rays + [cx, cy]). */
 export const STAR_LUT_WIDTH = 5;
 export const STAR_RAYS = 16;
+export const LEGACY_LUT_WIDTH = FAR_LUT_WIDTH + STRIPS_LUT_WIDTH + STAR_LUT_WIDTH;
 
 export type CutoutPoint = [number, number];
 export type CutoutPolygon = CutoutPoint[];
 export type CutoutShapes = Record<Exclude<SingleMethodId, 'mesh'>, CutoutPolygon[]>;
+
+export type TangramFallbackReason = 'none' | 'mode' | 'guard' | 'invalid';
+
+export interface TangramRow {
+  readonly valid: boolean;
+  readonly triCount: 3 | 4 | 5 | 6;
+  readonly vertexCount: 5 | 6 | 7 | 8;
+  readonly vertices: readonly [number, number][];
+  readonly boundary: readonly number[];
+  readonly triangles: readonly [number, number, number][];
+  readonly word: number;
+  readonly nominalArea: number;
+  readonly minAngleDeg: number;
+}
+
+export interface EffectiveTangramState {
+  readonly useCardFallback: boolean;
+  readonly reason: TangramFallbackReason;
+  readonly activeTriangles: 2 | 3 | 4 | 5 | 6;
+  readonly rowIndex: number;
+  readonly cardGuard: number;
+}
+
+export interface FineAtlasCertificate {
+  readonly version: 1;
+  readonly grid: number;
+  readonly tileSize: number;
+  readonly blockSize: number;
+  readonly fineAlphaBlockCount: number;
+  readonly fineAlphaBase64: string;
+  readonly fineDepthBlockCount: number;
+  readonly fineDepthBase64: string;
+}
 
 export interface ElevationSample {
   elevationDeg: number;
@@ -100,6 +152,17 @@ export interface TangramQualitySummary {
   maxTestedGuard?: number;
   minActiveTriangles?: number;
   verifiedMsaaSamples?: number;
+  certifiedModes?: 'blend+parallax' | 'all';
+  fineCertificateBytes?: number;
+}
+
+export interface BakedSpeciesCutouts {
+  lut: string;
+  atlas: string;
+  coverage: Omit<CoverageVerification, 'blendedOnly'>;
+  quality?: TangramQualitySummary;
+  tangramV3Base64?: string;
+  fineCert?: FineAtlasCertificate;
 }
 
 export interface TreeAsset {
@@ -118,6 +181,10 @@ export interface TreeAsset {
   albedoBytes: Uint8Array;
   normalDepthBytes: Uint8Array;
   cutoutLut: THREE.DataTexture;
+  tangramLut: THREE.DataTexture;
+  tangramRows: readonly TangramRow[];
+  tangramAssetValid: boolean;
+  lutBytes: EngineSnapshot['lutBytes'];
   cutoutRows: {
     valid: boolean;
     shapes: CutoutShapes;
@@ -203,12 +270,12 @@ export interface EngineSnapshot {
   cutoutFallback: boolean;
   /** Active non-degenerate triangles for the current view and method. */
   activeTriangles: number;
-  /** Active Tangram bands (1, 2, or 3) for the current view. */
-  tangramActiveQuads: 1 | 2 | 3;
   /** Active non-degenerate Tangram triangles for the current view, or 2 on fallback. */
   tangramActiveTriangles: number;
   tangramFallbackActive: boolean;
+  tangramFallbackReason: TangramFallbackReason;
   tangramQuality?: TangramQualitySummary | null;
+  cutoutQuality?: TangramQualitySummary | null;
   currentShadedPct: {
     treeFill: number;
     tangram6: number;
@@ -223,6 +290,7 @@ export interface EngineSnapshot {
   bakeMs: number;
   lutBytes: {
     tangram: number;
+    far: number;
     strips: number;
     star: number;
   };
@@ -230,7 +298,7 @@ export interface EngineSnapshot {
     treeCount: number;
     visibleCount: number;
     submittedTriangles: number;
-    /** Non-degenerate active triangles across visible forest instances (accounting for collapsed Tangram quads). */
+    /** Non-degenerate active triangles across visible forest instances. */
     activeTriangles: number;
     midCount: number;
     farCount: number;

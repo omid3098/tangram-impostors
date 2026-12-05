@@ -9,6 +9,7 @@ import type {
   SceneMode,
   SingleMethodId,
   SpeciesId,
+  TangramFallbackReason,
   ThemeId,
 } from '../core/types';
 import {
@@ -360,9 +361,9 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
   let pointerDownOnStage = false;
   const heldStageNavKeys = new Set<string>();
   let lastState: EngineState | null = null;
-  let lastTangramActiveQuads: 1 | 2 | 3 | null = null;
   let lastTangramActiveTriangles: number | null = null;
   let lastTangramFallbackActive: boolean | null = null;
+  let lastTangramFallbackReason: TangramFallbackReason | null = null;
   let lastActiveTriangles: number | null = null;
   let lastBenchSignature = '';
   let lastBenchmarkReport: BenchmarkReport | null = null;
@@ -1249,7 +1250,8 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
     engine.setSceneMode(initialHash.modeOverride);
   }
   engine.resize();
-  setTangramLutBytes(engine.getSnapshot().lutBytes.tangram);
+  const initialLutBytes = engine.getSnapshot().lutBytes;
+  setTangramLutBytes(initialLutBytes.tangram, initialLutBytes.far);
 
   if (activeSheet !== 'none') {
     sheets.setOpen(activeSheet);
@@ -1320,13 +1322,13 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
   }
 
   function render(snapshot: EngineSnapshot): void {
-    setTangramLutBytes(snapshot.lutBytes.tangram);
+    setTangramLutBytes(snapshot.lutBytes.tangram, snapshot.lutBytes.far);
     const t = getStrings(lang);
     const { state } = snapshot;
     lastState = { ...state };
-    lastTangramActiveQuads = snapshot.tangramActiveQuads;
     lastTangramActiveTriangles = snapshot.tangramActiveTriangles;
     lastTangramFallbackActive = snapshot.tangramFallbackActive;
+    lastTangramFallbackReason = snapshot.tangramFallbackReason;
     lastActiveTriangles = snapshot.activeTriangles;
     lastBenchSignature = getBenchSignature(snapshot);
     lastBenchmarkReport = snapshot.benchmarkReport;
@@ -1524,6 +1526,8 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
     const activeShadedPct = getShadedPctForSingle(snapshot, state.singleMethod);
     const stepActiveTris =
       state.singleMethod === 'tangram' ? snapshot.tangramActiveTriangles : snapshot.activeTriangles;
+    const stepIsFallback =
+      state.singleMethod === 'tangram' ? snapshot.tangramFallbackActive : snapshot.cutoutFallback;
     setTextIfChanged(stepWasteTitle, isMeshActive ? t.steps.wasteTitleMesh : t.steps.wasteTitle);
     setTextIfChanged(
       stepWasteStat,
@@ -1531,7 +1535,7 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
         state.singleMethod,
         stepActiveTris,
         activeShadedPct,
-        snapshot.tangramActiveQuads,
+        stepIsFallback,
       ),
     );
 
@@ -1543,7 +1547,10 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
       setAttrIfChanged(barsList, 'aria-label', t.methodGroupLabel);
 
       const floorPct = Math.max(0, Math.min(100, snapshot.currentShadedPct.treeFill));
-      setTextIfChanged(floorNote, t.bars.floorNote(floorPct));
+      const floorFallbackReason: TangramFallbackReason = snapshot.tangramFallbackActive
+        ? (snapshot.tangramFallbackReason === 'none' ? 'guard' : snapshot.tangramFallbackReason)
+        : 'none';
+      setTextIfChanged(floorNote, t.bars.floorNote(floorPct, floorFallbackReason));
 
       // On phone, show Tangram + active cutout (or Star when Tangram/Mesh is selected) -> 2 clean rows!
       const phoneSecondMethod: SingleMethodId =
@@ -1565,7 +1572,12 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
         refs.btn.tabIndex = active ? 0 : -1;
         setTextIfChanged(
           refs.name,
-          t.singleBarName(method, snapshot.sourceTriangleCount, snapshot.tangramActiveTriangles),
+          t.singleBarName(
+            method,
+            snapshot.sourceTriangleCount,
+            snapshot.tangramActiveTriangles,
+            method === 'tangram' ? snapshot.tangramFallbackActive : false,
+          ),
         );
         setTextIfChanged(refs.metric, formatPct(rawPct, lang));
         refs.fill.style.width = `${fillPct.toFixed(1)}%`;
@@ -1575,8 +1587,8 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
     } else {
       // Forest Proof (Triangle count shown ONCE!)
       const fs = snapshot.forestStats;
-      const hasCollapsedQuads = fs.activeTriangles < fs.submittedTriangles;
-      setTextIfChanged(forestHeroTris, t.forest.heroTris(fs.activeTriangles, hasCollapsedQuads));
+      const hasCollapsedTris = fs.activeTriangles < fs.submittedTriangles;
+      setTextIfChanged(forestHeroTris, t.forest.heroTris(fs.activeTriangles, hasCollapsedTris));
       setTextIfChanged(
         forestSplitLine,
         isNarrow
@@ -1643,9 +1655,10 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
       getBenchSignature(snapshot) !== lastBenchSignature
       || snapshot.benchmarkReport !== lastBenchmarkReport;
     const stateChanged = hasEngineStateChanged(lastState, snapshot.state);
-    const quadsChanged = snapshot.tangramActiveQuads !== lastTangramActiveQuads;
     const tangramTrisChanged = snapshot.tangramActiveTriangles !== lastTangramActiveTriangles;
-    const fallbackChanged = snapshot.tangramFallbackActive !== lastTangramFallbackActive;
+    const fallbackChanged =
+      snapshot.tangramFallbackActive !== lastTangramFallbackActive
+      || snapshot.tangramFallbackReason !== lastTangramFallbackReason;
 
     const immediateUpdate =
       pointerDownOnStage
@@ -1656,7 +1669,6 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
       || (snapshot.state.sceneMode === 'single'
         && (snapshot.state.singleMethod === 'strips' || snapshot.state.singleMethod === 'far1')
         && snapshot.activeTriangles !== lastActiveTriangles)
-      || quadsChanged
       || tangramTrisChanged
       || fallbackChanged;
 

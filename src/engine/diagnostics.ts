@@ -1,9 +1,10 @@
 import type { Vector3 } from 'three';
-import { decodeTangramTriangles, type CutoutTriangle } from '../core/cutout-layout';
-import { hemiOctaBasis, isHemiBasisRow, octUVToDir, uprightCardBasis } from '../core/octahedral';
+import { CARD_SHAPE, decodeGuardedTriangle, guardToBin, type CutoutTriangle } from '../core/cutout-layout';
+import { hemiOctaBasis, isHemiBasisRow, isHemiBasisTangramRow, octUVToDir, uprightCardBasis } from '../core/octahedral';
 import {
-  A2C_ALPHA_MIN, ALPHA_CUTOFF, ATLAS_CELLS, ATLAS_GRID, ATLAS_SIZE, CUTOUT_LUT_WIDTH, MAX_PARALLAX_SHIFT,
-  TILE_GUTTER, TILE_SIZE, type EngineController, type EngineState, type LanguageId, type ThemeId, type TreeAsset, type ViewSelection,
+  A2C_ALPHA_MIN, ALPHA_CUTOFF, ATLAS_CELLS, ATLAS_GRID, ATLAS_SIZE, CUTOUT_SEAM_PAD, MAX_PARALLAX_SHIFT,
+  TILE_GUTTER, TILE_SIZE, type EffectiveTangramState, type EngineController, type EngineState,
+  type LanguageId, type ThemeId, type TreeAsset, type ViewSelection,
 } from '../core/types';
 
 type Point = [number, number];
@@ -16,14 +17,66 @@ const diagnosticColors = {
   light: { background: '#f1f5f9', grid: '#8394a9', text: '#334155', edge: '#007252', marker: '#005b43' },
 };
 
-function cutoutTriangles(asset: TreeAsset, index: number, method: EngineState['singleMethod']): Triangle[] {
-  if (method === 'mesh') return [];
-  if (method === 'tangram' && asset.cutoutRows[index].valid) {
-    const bytes = asset.cutoutLut.image.data as Uint8Array;
-    return decodeTangramTriangles(bytes.subarray(index * CUTOUT_LUT_WIDTH * 4));
+const cross = (a: Point, b: Point, c: Point) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+const toTriangles = ([a, b, c, d]: Point[]): Triangle[] => d ? [[a, b, c], [a, c, d]] : [[a, b, c]];
+
+export function tangramTriangles(asset: Pick<TreeAsset, 'tangramRows'>, effective: EffectiveTangramState): Triangle[] {
+  if (effective.useCardFallback) return CARD_SHAPE.flatMap(toTriangles);
+  const row = asset.tangramRows[effective.rowIndex];
+  const guard = guardToBin(Math.max(effective.cardGuard, CUTOUT_SEAM_PAD));
+  const triangles: Triangle[] = [];
+  for (let i = 0; i < effective.activeTriangles; i++) {
+    const triangle = decodeGuardedTriangle(row, i, guard);
+    if (triangle && Math.abs(cross(...triangle)) > 1e-10) triangles.push(triangle);
   }
-  return asset.cutoutRows[index].shapes[method].flatMap(([a, b, c, d]): Triangle[] =>
-    d ? [[a, b, c], [a, c, d]] : [[a, b, c]]);
+  return triangles;
+}
+
+export function triangleUnionArea(triangles: Triangle[]) {
+  const cuts: number[] = [];
+  const spans = triangles.map(triangle => {
+    const edges = triangle.map((a, i) => {
+      cuts.push(a[0]);
+      const b = triangle[(i + 1) % 3];
+      return { a, b, lo: Math.min(a[0], b[0]), hi: Math.max(a[0], b[0]) };
+    }).filter(edge => edge.lo < edge.hi);
+    return edges;
+  });
+  const edges = spans.flat();
+  for (let i = 0; i < edges.length; i++) {
+    const { a, b, lo, hi } = edges[i];
+    for (let j = 0; j < i; j++) {
+      const other = edges[j];
+      const left = Math.max(lo, other.lo);
+      const right = Math.min(hi, other.hi);
+      if (left >= right) continue;
+      const ca = cross(a, b, other.a), cb = cross(a, b, other.b);
+      if (ca === cb) continue;
+      const x = other.a[0] + (other.b[0] - other.a[0]) * ca / (ca - cb);
+      if (x > left && x < right) cuts.push(x);
+    }
+  }
+  cuts.sort((a, b) => a - b);
+  let area = 0;
+  // Between all vertex and crossing x coordinates, the union height is linear.
+  for (let i = 1; i < cuts.length; i++) {
+    const width = cuts[i] - cuts[i - 1];
+    if (width <= 1e-12) continue;
+    const x = cuts[i - 1] + width / 2;
+    const intervals: [number, number][] = [];
+    for (const triangle of spans) {
+      const y = triangle.filter(({ lo, hi }) => x > lo && x < hi)
+        .map(({ a, b }) => a[1] + (x - a[0]) * (b[1] - a[1]) / (b[0] - a[0]));
+      if (y.length === 2) intervals.push([Math.min(...y), Math.max(...y)]);
+    }
+    intervals.sort(([a], [b]) => a - b);
+    let high = -Infinity;
+    for (const [bottom, top] of intervals) {
+      if (top > high) area += width * (top - Math.max(bottom, high));
+      high = Math.max(high, top);
+    }
+  }
+  return area;
 }
 
 function atlasOverview(asset: TreeAsset): HTMLCanvasElement {
@@ -227,11 +280,11 @@ function drawCutout(context: CanvasRenderingContext2D, image: HTMLCanvasElement,
   const [left, top] = point([0, 1]);
   const path = new Path2D();
   for (const [a, b, c] of triangles) {
-    const cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-    if (cross === 0) continue;
+    const signedArea = cross(a, b, c);
+    if (Math.abs(signedArea) <= 1e-10) continue;
     path.moveTo(...point(a));
-    path.lineTo(...point(cross > 0 ? b : c));
-    path.lineTo(...point(cross > 0 ? c : b));
+    path.lineTo(...point(signedArea > 0 ? b : c));
+    path.lineTo(...point(signedArea > 0 ? c : b));
     path.closePath();
   }
   context.save();
@@ -264,14 +317,18 @@ export function createDiagnostics(canvases: DiagnosticCanvases) {
   const silhouetteContext = cutoutContext ? silhouette.getContext('2d') : null;
   const maskContext = wasteContext ? mask.getContext('2d') : null;
   return {
-    draw(asset: TreeAsset, view: ViewSelection, row: number, state: EngineState, method: EngineState['singleMethod'], position: Vector3, theme: ThemeId, language: LanguageId, msaa: boolean) {
+    draw(asset: TreeAsset, view: ViewSelection, row: number, effective: EffectiveTangramState, tangram: Triangle[],
+      state: EngineState, position: Vector3, theme: ThemeId, language: LanguageId, msaa: boolean) {
       if (atlasContext) drawAtlas(atlasContext, atlasOverview(asset), view, theme, language);
       const eye = position.clone().divideScalar(asset.cardHalfExtent);
       const n = eye.clone().setY(Math.max(0, eye.y)).normalize();
       if (!n.lengthSq()) n.set(0, 0, 1);
       const upright = uprightCardBasis(n);
-      let triangles = cutoutTriangles(asset, row, method);
-      if (triangles.length && method !== 'card' && asset.cutoutRows[row].valid && isHemiBasisRow(row)) {
+      const method = state.singleMethod;
+      let triangles = method === 'mesh' ? [] : method === 'tangram' ? tangram : asset.cutoutRows[row].shapes[method].flatMap(toTriangles);
+      const pole = method === 'tangram' ? !effective.useCardFallback && isHemiBasisTangramRow(effective.rowIndex)
+        : method !== 'card' && asset.cutoutRows[row].valid && isHemiBasisRow(row);
+      if (triangles.length && pole) {
         const { right, up } = hemiOctaBasis(n);
         const xx = right.dot(upright.right), xy = up.dot(upright.right);
         const yx = right.dot(upright.up), yy = up.dot(upright.up);

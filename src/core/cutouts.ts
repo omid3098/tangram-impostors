@@ -1,11 +1,16 @@
 import * as THREE from 'three';
 import { bakedCutouts } from './baked-cutouts';
-import { decodeShapes, FALLBACK_SHAPES, FAR_OFFSET, polygonArea, STAR_OFFSET, STRIPS_OFFSET, validateAtlasCertificate } from './cutout-layout';
-import { bakeOctahedralAtlases, cutoutRowAt, cutoutRowView, isHemiBasisRow, selectViewTriangle } from './octahedral';
 import {
-  ATLAS_GRID, ATLAS_SIZE, CUTOUT_FALLBACK, CUTOUT_HORIZON_TIER_ROWS, CUTOUT_LUT_WIDTH,
-  CUTOUT_ROW_COUNT, CUTOUT_TRI_COUNT, CUTOUT_UPPER_ROWS, TILE_SIZE,
-  type CutoutShapes, type EngineSnapshot, type SpeciesId, type TangramQualitySummary, type TreeAsset,
+  decodeLegacyShapes, FALLBACK_SHAPES, FAR_OFFSET, LEGACY_STAR_OFFSET, LEGACY_STRIPS_OFFSET, packTangramTexture,
+  polygonArea, validateAtlasCertificate, validateLiveFineAtlasCertificate,
+} from './cutout-layout';
+import { bakeOctahedralAtlases, cutoutRowView, isHemiBasisRow, selectTangramRow } from './octahedral';
+import {
+  ATLAS_CERT_BLOCK, ATLAS_GRID, ATLAS_SIZE, CUTOUT_FALLBACK, CUTOUT_HORIZON_TIER_ROWS, CUTOUT_LUT_WIDTH,
+  CUTOUT_TRI_COUNT, CUTOUT_UPPER_ROWS, FAR_BYTES_PER_ROW, LEGACY_LUT_WIDTH, LEGACY_TOTAL_ROWS, STAR_LUT_WIDTH,
+  STRIPS_LUT_WIDTH, TANGRAM_BYTES_PER_ROW, TANGRAM_TEX_HEIGHT, TANGRAM_TEX_WIDTH, TANGRAM_TOTAL_ROWS,
+  TANGRAM_UPPER_ROWS_PER_TIER, TILE_SIZE,
+  type BakedSpeciesCutouts, type CutoutShapes, type EngineSnapshot, type SpeciesId, type TangramRow, type TreeAsset,
 } from './types';
 
 const TAU = 2 * Math.PI;
@@ -18,8 +23,9 @@ const areaOf = (shapes: CutoutShapes, treeFill: number): Areas => {
     star16: total('star'), strips16: total('strips'), card2: 100 };
 };
 
-function makeLut(data: Uint8Array<ArrayBuffer>, width: number, format: THREE.PixelFormat) {
-  const tex = new THREE.DataTexture(data, width, CUTOUT_ROW_COUNT, format, THREE.UnsignedByteType);
+function makeLut(data: Uint8Array<ArrayBuffer>, width: number, height: number) {
+  const tex = new THREE.DataTexture(data, width, height, THREE.RGBAIntegerFormat, THREE.UnsignedByteType);
+  tex.internalFormat = 'RGBA8UI';
   tex.minFilter = tex.magFilter = THREE.NearestFilter;
   tex.flipY = tex.generateMipmaps = false;
   tex.needsUpdate = true;
@@ -45,71 +51,99 @@ function average(rows: Areas[]): Areas {
   return value;
 }
 
-async function bakeCutoutsAndVerify(species: SpeciesId, albedo: Uint8Array, depth: Uint8Array) {
+const tangramAreaPct = (row?: TangramRow) => row?.valid ? 100 * row.nominalArea : 100;
+
+export async function loadBakedCutouts(baked: BakedSpeciesCutouts, albedo: Uint8Array, depth: Uint8Array):
+  Promise<Pick<TreeAsset, 'cutoutLut' | 'tangramLut' | 'tangramRows' | 'tangramAssetValid' | 'lutBytes'
+    | 'cutoutRows' | 'cutoutDecodeMs' | 'cutoutInitMs' | 'elevationCurve' | 'meanAreaPct' | 'coverage' | 'tangramQuality'>> {
   const start = performance.now();
-  const baked = bakedCutouts[species];
-  const expectedSize = CUTOUT_LUT_WIDTH * CUTOUT_ROW_COUNT * 4;
-  let bytes: Uint8Array<ArrayBuffer> | undefined;
+  const compactStride = LEGACY_LUT_WIDTH * 4;
+  const v2Stride = CUTOUT_LUT_WIDTH * 4;
+  const legacyBytes = new Uint8Array(compactStride * LEGACY_TOTAL_ROWS);
+  const legacyBakedValid = new Uint8Array(LEGACY_TOTAL_ROWS);
   try {
     const decoded = fromBase64(baked.lut);
-    if (decoded.length === expectedSize) bytes = decoded;
+    if (decoded.length === legacyBytes.length) {
+      legacyBytes.set(decoded);
+      for (let i = 0; i < LEGACY_TOTAL_ROWS; i++) legacyBakedValid[i] = Number(decoded[i * compactStride + 6] > 0);
+    } else if (decoded.length === v2Stride * LEGACY_TOTAL_ROWS) {
+      for (let i = 0; i < LEGACY_TOTAL_ROWS; i++) {
+        const start = i * v2Stride;
+        legacyBakedValid[i] = Number(decoded[start + 3] > 0);
+        legacyBytes.set(decoded.subarray(start + 4 * FAR_OFFSET, start + v2Stride), i * compactStride);
+      }
+    }
   } catch {
-    // Missing or malformed lookup data uses the invalid-row markers below.
+    // Missing or malformed comparison data leaves every comparison row invalid.
+  }
+  let tangramBytes: Uint8Array | undefined;
+  try {
+    if (baked.tangramV3Base64) tangramBytes = fromBase64(baked.tangramV3Base64);
+  } catch {
+    // The texture packer fills absent rows with the invalid Tangram sentinel.
   }
   const cutoutDecodeMs = performance.now() - start;
   let validTiles: Uint8Array | undefined;
-  if (bytes && typeof DecompressionStream === 'function') {
+  if (typeof DecompressionStream === 'function') {
     try {
       validTiles = validateAtlasCertificate(albedo, depth, await unpackAtlas(baked.atlas));
     } catch {
       // The live atlas is still usable with the full card when its certificate cannot be verified.
     }
   }
-  bytes ??= new Uint8Array(expectedSize);
+  const fine = baked.fineCert;
+  const tangramAssetValid = tangramBytes?.length === TANGRAM_TOTAL_ROWS * TANGRAM_BYTES_PER_ROW
+    && validTiles?.every(tile => tile === 1) === true
+    && fine?.grid === ATLAS_GRID && fine.tileSize === TILE_SIZE
+    && validateLiveFineAtlasCertificate(fine, albedo, depth).valid;
+  const { data: tangramTexels, rows: tangramRows } = packTangramTexture(tangramAssetValid ? tangramBytes : undefined);
   const tileFill = new Float32Array(ATLAS_GRID ** 2);
-  for (let y = 2; y < ATLAS_SIZE; y += 4) for (let x = 2; x < ATLAS_SIZE; x += 4) {
+  for (let y = 2; y < ATLAS_SIZE; y += ATLAS_CERT_BLOCK) for (let x = 2; x < ATLAS_SIZE; x += ATLAS_CERT_BLOCK) {
     tileFill[Math.floor(y / TILE_SIZE) * ATLAS_GRID + Math.floor(x / TILE_SIZE)] += albedo[(y * ATLAS_SIZE + x) * 4 + 3] / 255;
   }
   const cutoutRows: TreeAsset['cutoutRows'] = [];
   const views: ReturnType<typeof cutoutRowView>[] = [];
-  for (let i = 0; i < CUTOUT_ROW_COUNT; i++) {
+  for (let i = 0; i < LEGACY_TOTAL_ROWS; i++) {
     // Both distance tiers use the same atlas frames and weights.
     const viewRow = i < CUTOUT_UPPER_ROWS ? i % CUTOUT_TRI_COUNT
       : CUTOUT_UPPER_ROWS + (i - CUTOUT_UPPER_ROWS) % CUTOUT_HORIZON_TIER_ROWS;
     const view = views[viewRow] ??= cutoutRowView(viewRow);
-    const offset = i * CUTOUT_LUT_WIDTH * 4;
-    const data = bytes.subarray(offset, offset + CUTOUT_LUT_WIDTH * 4);
-    const valid = data[3] > 0 && view.frameIndices.every((tile, j) =>
+    const offset = i * compactStride;
+    const data = legacyBytes.subarray(offset, offset + compactStride);
+    const valid = legacyBakedValid[i] === 1 && view.frameIndices.every((tile, j) =>
       (i >= CUTOUT_UPPER_ROWS && view.weights[j] === 0) || validTiles?.[tile] === 1);
     // Invalid rows can be recognized by each method's first fetch.
-    if (!valid) {
-      data[3] = 0;
-      data.fill(255, 4 * STRIPS_OFFSET, 4 * STAR_OFFSET);
-    }
-    data[4 * (FAR_OFFSET + 1) + 2] = Number(valid);
-    data[4 * (STAR_OFFSET + 4) + 2] = Number(valid);
-    const shapes = valid ? decodeShapes(data, isHemiBasisRow(i)) : FALLBACK_SHAPES;
+    if (!valid) data.fill(255, 4 * LEGACY_STRIPS_OFFSET, 4 * LEGACY_STAR_OFFSET);
+    data[6] = Number(valid);
+    data[4 * (LEGACY_STAR_OFFSET + 4) + 2] = Number(valid);
+    const shapes = valid ? decodeLegacyShapes(data, isHemiBasisRow(i)) : FALLBACK_SHAPES;
     const fill = view.frameIndices.reduce((sum, tile, j) => sum + tileFill[tile] * view.weights[j], 0);
-    cutoutRows.push({ valid, shapes, area: areaOf(shapes, 100 * fill / (TILE_SIZE / 4) ** 2) });
+    cutoutRows.push({ valid, shapes, area: areaOf(shapes, 100 * fill / (TILE_SIZE / ATLAS_CERT_BLOCK) ** 2) });
   }
   cutoutRows.push({ valid: false, shapes: FALLBACK_SHAPES, area: areaOf(FALLBACK_SHAPES, 0) });
   const elevationCurve = [0, 10, 20, 30, 40, 50, 60, 70, 80, 85].map((elevationDeg) => {
     const e = THREE.MathUtils.degToRad(elevationDeg);
     const rows = Array.from({ length: 48 }, (_, i) => {
       const az = (i + 0.5) * TAU / 48;
-      const view = selectViewTriangle(new THREE.Vector3(Math.cos(e) * Math.sin(az), Math.sin(e), Math.cos(e) * Math.cos(az)));
-      return cutoutRows[cutoutRowAt(view.gridU * 2, view.gridV * 2, Infinity)].area;
+      const { legacyRowIndex, rowIndex } = selectTangramRow([Math.cos(e) * Math.sin(az), Math.sin(e), Math.cos(e) * Math.cos(az)], Infinity);
+      return { ...cutoutRows[legacyRowIndex].area, tangram6: tangramAreaPct(tangramRows[rowIndex]) };
     });
     const a = average(rows);
     return { elevationDeg, treeFillPct: a.treeFill, tangram6Pct: a.tangram6,
       tangramFar1Pct: a.far1, star16Pct: a.star16, strips16Pct: a.strips16, cardPct: 100 };
   });
   return {
-    cutoutLut: makeLut(bytes, CUTOUT_LUT_WIDTH, THREE.RGBAIntegerFormat),
+    cutoutLut: makeLut(legacyBytes, LEGACY_LUT_WIDTH, LEGACY_TOTAL_ROWS),
+    tangramLut: makeLut(tangramTexels, TANGRAM_TEX_WIDTH, TANGRAM_TEX_HEIGHT),
+    tangramRows, tangramAssetValid,
+    lutBytes: { tangram: TANGRAM_BYTES_PER_ROW * TANGRAM_TOTAL_ROWS, far: FAR_BYTES_PER_ROW * LEGACY_TOTAL_ROWS,
+      strips: STRIPS_LUT_WIDTH * 4 * LEGACY_TOTAL_ROWS, star: STAR_LUT_WIDTH * 4 * LEGACY_TOTAL_ROWS },
     cutoutRows, cutoutDecodeMs, cutoutInitMs: performance.now() - start, elevationCurve,
-    meanAreaPct: average(cutoutRows.slice(0, CUTOUT_TRI_COUNT).map(row => row.area)),
-    coverage: { ...baked.coverage, blendedOnly: false },
-    tangramQuality: (baked as { quality?: TangramQualitySummary }).quality,
+    meanAreaPct: { ...average(cutoutRows.slice(0, CUTOUT_TRI_COUNT).map(row => row.area)),
+      tangram6: tangramRows.slice(0, TANGRAM_UPPER_ROWS_PER_TIER)
+        .reduce((sum, row) => sum + tangramAreaPct(row), 0) / TANGRAM_UPPER_ROWS_PER_TIER },
+    coverage: { ...baked.coverage, blendedOnly: tangramAssetValid },
+    tangramQuality: tangramAssetValid ? baked.quality : undefined,
   };
 }
 
@@ -117,7 +151,7 @@ export async function buildTreeAsset(renderer: THREE.WebGLRenderer, species: Spe
   const start = performance.now();
   const { group, ...bake } = bakeOctahedralAtlases(renderer, species);
   try {
-    const cutouts = await bakeCutoutsAndVerify(species, bake.albedoBytes, bake.normalDepthBytes);
+    const cutouts = await loadBakedCutouts(bakedCutouts[species], bake.albedoBytes, bake.normalDepthBytes);
     return { species, meshGroup: group, ...bake, ...cutouts, bakeMs: performance.now() - start };
   } catch (error) {
     bake.albedoAtlas.dispose();
@@ -132,6 +166,7 @@ export async function buildTreeAsset(renderer: THREE.WebGLRenderer, species: Spe
   }
 }
 
-export function computeCutoutAreaForTri(asset: TreeAsset, row: number): EngineSnapshot['currentShadedPct'] {
-  return asset.cutoutRows[row]?.area ?? asset.cutoutRows[CUTOUT_FALLBACK].area;
+export function computeCutoutAreaForTri(asset: TreeAsset, legacyRow: number, tangramRowIndex?: number): EngineSnapshot['currentShadedPct'] {
+  const area = (asset.cutoutRows[legacyRow] ?? asset.cutoutRows[CUTOUT_FALLBACK]).area;
+  return tangramRowIndex === undefined ? area : { ...area, tangram6: tangramAreaPct(asset.tangramRows[tangramRowIndex]) };
 }

@@ -1,16 +1,22 @@
 import {
   ATLAS_CERT_BLOCK, ATLAS_SIZE, CUTOUT_SEAM_PAD, FAR_LUT_WIDTH, MAX_CERTIFIED_CARD_GUARD, STAR_RADIUS_UV, STAR_RAYS,
-  STRIPS_LUT_WIDTH, STRIPS_ROWS, TANGRAM_BAND_MAX, TANGRAM_BAND_MIN, TANGRAM_FAR_MAX,
-  TANGRAM_FAR_MIN, TANGRAM_LUT_WIDTH, TILE_SIZE, type CutoutPoint, type CutoutPolygon, type CutoutShapes,
+  STRIPS_LUT_WIDTH, STRIPS_ROWS, TANGRAM_BAND_MAX, TANGRAM_BAND_MIN, TANGRAM_BYTES_PER_ROW, TANGRAM_COORD_MIN,
+  TANGRAM_COORD_STEP, TANGRAM_FAR_MAX, TANGRAM_FAR_MIN, TANGRAM_INVALID_WORD, TANGRAM_TEX_HEIGHT,
+  TANGRAM_TEX_WIDTH, TANGRAM_TOTAL_ROWS, TILE_SIZE, V2_TANGRAM_LUT_WIDTH,
+  type CutoutPoint, type CutoutPolygon, type CutoutShapes, type EffectiveTangramState, type FineAtlasCertificate,
+  type TangramFallbackReason, type TangramRow,
 } from './types';
 
 export type CutoutTriangle = [CutoutPoint, CutoutPoint, CutoutPoint];
 
 export const BAND_SCALE = (TANGRAM_BAND_MAX - TANGRAM_BAND_MIN) / 255;
 export const FAR_SCALE = (TANGRAM_FAR_MAX - TANGRAM_FAR_MIN) / 255;
-export const FAR_OFFSET = TANGRAM_LUT_WIDTH;
+export const FAR_OFFSET = V2_TANGRAM_LUT_WIDTH;
 export const STRIPS_OFFSET = FAR_OFFSET + FAR_LUT_WIDTH;
 export const STAR_OFFSET = STRIPS_OFFSET + STRIPS_LUT_WIDTH;
+export const LEGACY_FAR_OFFSET = 0;
+export const LEGACY_STRIPS_OFFSET = FAR_LUT_WIDTH;
+export const LEGACY_STAR_OFFSET = LEGACY_STRIPS_OFFSET + STRIPS_LUT_WIDTH;
 export const CERT_SIZE = ATLAS_SIZE / ATLAS_CERT_BLOCK;
 export const CERT_TILE_SIZE = TILE_SIZE / ATLAS_CERT_BLOCK;
 export const STAR_AXES = Array.from({ length: STAR_RAYS }, (_, i): CutoutPoint => {
@@ -64,8 +70,9 @@ export function stripHeight(hemiBasis: boolean) {
 
 const band = (code: number) => TANGRAM_BAND_MIN + code * BAND_SCALE;
 
-function miterTriangle(triangle: CutoutTriangle, pad: number): CutoutPolygon {
-  return triangle.map(([x, y], i): CutoutPoint => {
+function miterTriangle(triangle: CutoutTriangle, pad: number): CutoutTriangle {
+  const corner = (i: number): CutoutPoint => {
+    const [x, y] = triangle[i];
     const prev = triangle[(i + 2) % 3], next = triangle[(i + 1) % 3];
     const ax = x - prev[0], ay = y - prev[1];
     const bx = next[0] - x, by = next[1] - y;
@@ -74,7 +81,199 @@ function miterTriangle(triangle: CutoutTriangle, pad: number): CutoutPolygon {
     const bX = bx / bLength, bY = by / bLength;
     const denominator = 1 + (aX * bX + aY * bY);
     return [x + pad * (aY + bY) / denominator, y - pad * (aX + bX) / denominator];
-  });
+  };
+  return [corner(0), corner(1), corner(2)];
+}
+
+const INVALID_TANGRAM_ROW: TangramRow = {
+  valid: false, triCount: 6, vertexCount: 8, vertices: [], boundary: [], triangles: [],
+  word: TANGRAM_INVALID_WORD, nominalArea: 0, minAngleDeg: 0,
+};
+
+const cross = (a: CutoutPoint, b: CutoutPoint, c: CutoutPoint) =>
+  (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+
+export function triangleMinAngleDeg([a, b, c]: CutoutTriangle): number {
+  const twiceArea = Math.abs(cross(a, b, c));
+  const angle = (p: CutoutPoint, q: CutoutPoint, r: CutoutPoint) =>
+    Math.atan2(twiceArea, (q[0] - p[0]) * (r[0] - p[0]) + (q[1] - p[1]) * (r[1] - p[1]));
+  return Math.min(angle(a, b, c), angle(b, c, a), angle(c, a, b)) * (180 / Math.PI);
+}
+
+/** Minimum signed distance from a point to the three support lines of a CCW triangle. */
+export function triangleDiskClearance(triangle: CutoutTriangle, center: CutoutPoint, radius: number): number {
+  let clearance = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const a = triangle[i], b = triangle[(i + 1) % 3];
+    clearance = Math.min(clearance, cross(a, b, center) / Math.hypot(b[0] - a[0], b[1] - a[1]) - radius);
+  }
+  return clearance;
+}
+
+function onSegment(a: CutoutPoint, b: CutoutPoint, p: CutoutPoint) {
+  return (p[0] - a[0]) * (p[0] - b[0]) <= 0 && (p[1] - a[1]) * (p[1] - b[1]) <= 0;
+}
+
+function segmentsIntersect(a: CutoutPoint, b: CutoutPoint, c: CutoutPoint, d: CutoutPoint) {
+  const abC = cross(a, b, c), abD = cross(a, b, d), cdA = cross(c, d, a), cdB = cross(c, d, b);
+  return (abC * abD < 0 && cdA * cdB < 0)
+    || (abC === 0 && onSegment(a, b, c)) || (abD === 0 && onSegment(a, b, d))
+    || (cdA === 0 && onSegment(c, d, a)) || (cdB === 0 && onSegment(c, d, b));
+}
+
+export function validateTangramRowBytes(bytes: Uint8Array, rowIndex: number):
+  { valid: boolean; reason?: string; row?: TangramRow } {
+  const fail = (reason: string) => ({ valid: false, reason });
+  const offset = rowIndex * TANGRAM_BYTES_PER_ROW;
+  if (!Number.isSafeInteger(rowIndex) || rowIndex < 0 || offset + TANGRAM_BYTES_PER_ROW > bytes.length) {
+    return fail('Row outside Tangram payload.');
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset + offset, TANGRAM_BYTES_PER_ROW);
+  const word = view.getUint32(16, true);
+  if (word === TANGRAM_INVALID_WORD) return fail('Invalid Tangram sentinel.');
+  const triCount = (3 + (word & 3)) as TangramRow['triCount'];
+  const vertexCount = (triCount + 2) as TangramRow['vertexCount'];
+  if (triCount < 6 && word >>> (2 + 6 * (triCount - 1))) return fail('Nonzero reserved Tangram bits.');
+  const coords: CutoutPoint[] = [];
+  for (let i = 0; i < vertexCount; i++) coords.push([view.getUint8(2 * i), view.getUint8(2 * i + 1)]);
+  for (let i = 2 * vertexCount; i < 16; i++) {
+    if (view.getUint8(i)) return fail('Nonzero unused Tangram vertex.');
+  }
+  const boundary = [0, 1, 2];
+  const triangles: [number, number, number][] = [[0, 1, 2]];
+  let twiceArea = cross(coords[0], coords[1], coords[2]);
+  if (twiceArea <= 0) return fail('Tangram root must have positive area.');
+  for (let t = 1; t < triCount; t++) {
+    const p = (word >>> (2 + 6 * (t - 1))) & 63;
+    const a = p & 7, b = p >> 3, c = t + 2;
+    if (a >= c || b >= c || a === b) return fail('Invalid Tangram ear parent.');
+    const edge = boundary.indexOf(a);
+    if (boundary[(edge + 1) % boundary.length] !== b) return fail('Tangram ear parent edge is not on the boundary.');
+    const area = cross(coords[b], coords[a], coords[c]);
+    if (area <= 0) return fail('Tangram ear must have positive area.');
+    twiceArea += area;
+    boundary.splice(edge + 1, 0, c);
+    triangles.push([b, a, c]);
+  }
+  // The directed edge sum cancels internal edges. On a simple CCW boundary, the positive
+  // triangles have winding sum 1 inside and 0 outside, so they tile it without overlap.
+  let boundaryArea = 0;
+  for (let i = 0; i < vertexCount; i++) {
+    const prev = coords[boundary[(i + vertexCount - 1) % vertexCount]];
+    const a = coords[boundary[i]], b = coords[boundary[(i + 1) % vertexCount]];
+    if (cross(prev, a, b) === 0 && (onSegment(prev, a, b) || onSegment(a, b, prev))) {
+      return fail('Tangram boundary doubles back.');
+    }
+    for (let j = i + 2; j < vertexCount; j++) {
+      if (i === 0 && j === vertexCount - 1) continue;
+      if (segmentsIntersect(a, b, coords[boundary[j]], coords[boundary[(j + 1) % vertexCount]])) {
+        return fail('Tangram boundary intersects itself.');
+      }
+    }
+    boundaryArea += a[0] * b[1] - a[1] * b[0];
+  }
+  if (boundaryArea !== twiceArea) return fail('Tangram triangles do not tile the boundary.');
+  const vertices = coords.map(([x, y]): CutoutPoint => [TANGRAM_COORD_MIN + x / 170, TANGRAM_COORD_MIN + y / 170]);
+  const minAngleDeg = Math.min(...triangles.map(([a, b, c]) => triangleMinAngleDeg([coords[a], coords[b], coords[c]])));
+  return {
+    valid: true,
+    row: { valid: true, triCount, vertexCount, vertices, boundary, triangles, word,
+      nominalArea: twiceArea * TANGRAM_COORD_STEP ** 2 / 2, minAngleDeg },
+  };
+}
+
+export function decodeTangramRow(bytes: Uint8Array, rowIndex: number): TangramRow {
+  return validateTangramRowBytes(bytes, rowIndex).row ?? INVALID_TANGRAM_ROW;
+}
+
+export function encodeTangramRow(vertices: readonly [number, number][], triangles: readonly [number, number, number][],
+  out = new Uint8Array(TANGRAM_BYTES_PER_ROW), byteOffset = 0): Uint8Array {
+  const triCount = triangles.length;
+  if (triCount < 3 || triCount > 6 || vertices.length !== triCount + 2) throw Error('Invalid Tangram dimensions.');
+  if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || byteOffset + TANGRAM_BYTES_PER_ROW > out.length) {
+    throw RangeError('Tangram row exceeds output buffer.');
+  }
+  const maxCoord = TANGRAM_COORD_MIN + 255 * TANGRAM_COORD_STEP;
+  const coords = vertices.map(([x, y]) => [x, y].map(value => {
+    if (!Number.isFinite(value) || value < TANGRAM_COORD_MIN || value > maxCoord) throw Error('Tangram vertex out of range.');
+    return Math.round((value - TANGRAM_COORD_MIN) / TANGRAM_COORD_STEP);
+  }));
+  const remaining = [...triangles];
+  const uses = new Uint8Array(vertices.length);
+  for (const [a, b, c] of remaining) {
+    if (!vertices[a] || !vertices[b] || !vertices[c] || cross(vertices[a], vertices[b], vertices[c]) <= 0) {
+      throw Error('Tangram triangle must use valid vertices and have positive area.');
+    }
+    uses[a]++;
+    uses[b]++;
+    uses[c]++;
+  }
+  const ears: [number, number, number][] = [];
+  while (remaining.length > 1) {
+    const ear = remaining.findIndex(triangle => triangle.some(i => uses[i] === 1));
+    if (ear < 0) throw Error('Cannot remove a Tangram ear.');
+    const [triangle] = remaining.splice(ear, 1);
+    const tip = triangle.findIndex(i => uses[i] === 1);
+    ears.push([triangle[(tip + 1) % 3], triangle[(tip + 2) % 3], triangle[tip]]);
+    for (const i of triangle) uses[i]--;
+  }
+  const order = [...remaining[0]];
+  let word = triCount - 3;
+  for (const [b, a, tip] of ears.reverse()) {
+    const parentA = order.indexOf(a), parentB = order.indexOf(b);
+    if (parentA < 0 || parentB < 0 || order.includes(tip)) throw Error('Tangram ears do not connect to the root.');
+    word |= (parentA | (parentB << 3)) << (2 + 6 * (order.length - 3));
+    order.push(tip);
+  }
+  const bytes = new Uint8Array(TANGRAM_BYTES_PER_ROW);
+  for (let i = 0; i < order.length; i++) bytes.set(coords[order[i]], 2 * i);
+  new DataView(bytes.buffer).setUint32(16, word, true);
+  const result = validateTangramRowBytes(bytes, 0);
+  if (!result.valid) throw Error(result.reason);
+  out.set(bytes, byteOffset);
+  return out;
+}
+
+export function effectiveTangram(row: TangramRow, rowIndex: number, opts: {
+  blend: boolean; parallax: boolean; cardGuard: number; validAsset: boolean; inDomain: boolean; isShadow?: boolean;
+}): EffectiveTangramState {
+  const { blend, parallax, cardGuard, validAsset, inDomain, isShadow } = opts;
+  let reason: TangramFallbackReason = 'none';
+  if (!blend || !parallax) reason = 'mode';
+  else if (isShadow) reason = 'invalid';
+  else if (!Number.isFinite(cardGuard) || exceedsCertifiedCardGuard(cardGuard)) reason = 'guard';
+  else if (!validAsset || !inDomain || !row.valid || !Number.isInteger(rowIndex)
+    || rowIndex < 0 || rowIndex >= TANGRAM_TOTAL_ROWS) reason = 'invalid';
+  const useCardFallback = reason !== 'none';
+  return { useCardFallback, reason, activeTriangles: useCardFallback ? 2 : row.triCount, rowIndex, cardGuard };
+}
+
+/** Round the UV pad upward. The renderer passes max(cardGuard, CUTOUT_SEAM_PAD). */
+export function guardToBin(g: number): number {
+  return Math.min(1024 * MAX_CERTIFIED_CARD_GUARD, Math.max(0, Math.ceil(1024 * g) || 0));
+}
+
+export function decodeGuardedTriangle(row: TangramRow, triIndex: number, guardBin: number): CutoutTriangle | null {
+  const indices = row.valid && row.triangles[triIndex];
+  if (!indices) return null;
+  const [a, b, c] = indices;
+  const triangle: CutoutTriangle = [row.vertices[a], row.vertices[b], row.vertices[c]];
+  return miterTriangle(triangle, guardToBin(guardBin / 1024) / 1024);
+}
+
+export function packTangramTexture(bytes?: Uint8Array): { data: Uint8Array<ArrayBuffer>; rows: TangramRow[] } {
+  const data = new Uint8Array(TANGRAM_TEX_WIDTH * TANGRAM_TEX_HEIGHT * 4).fill(255);
+  const rows = new Array<TangramRow>(TANGRAM_TOTAL_ROWS).fill(INVALID_TANGRAM_ROW);
+  if (bytes?.length === TANGRAM_TOTAL_ROWS * TANGRAM_BYTES_PER_ROW) {
+    for (let i = 0; i < rows.length; i++) {
+      const row = decodeTangramRow(bytes, i);
+      if (!row.valid) continue;
+      const offset = i * TANGRAM_BYTES_PER_ROW;
+      data.set(bytes.subarray(offset, offset + TANGRAM_BYTES_PER_ROW), offset);
+      rows[i] = row;
+    }
+  }
+  return { data, rows };
 }
 
 function decodeTangramBand(bytes: Uint8Array, i: number, pad: number, guard: number): CutoutPolygon | undefined {
@@ -129,22 +328,25 @@ export function decodeTangramTriangles(bytes: Uint8Array, guard = 0): CutoutTria
 }
 
 export function decodeShapes(bytes: Uint8Array, hemiBasis: boolean): CutoutShapes {
-  const far = (i: number) => TANGRAM_FAR_MIN + bytes[4 * FAR_OFFSET + i] * FAR_SCALE;
-  const tangram = decodeTangramPolygons(bytes);
+  return { ...decodeLegacyShapes(bytes.subarray(4 * FAR_OFFSET), hemiBasis), tangram: decodeTangramPolygons(bytes) };
+}
+
+export function decodeLegacyShapes(bytes: Uint8Array, hemiBasis: boolean): CutoutShapes {
+  const far = (i: number) => TANGRAM_FAR_MIN + bytes[i] * FAR_SCALE;
   const strips: CutoutPolygon[] = [];
   const [low, high] = stripHeight(hemiBasis);
   const step = (high - low) / STRIPS_ROWS;
   for (let i = 0; i < STRIPS_ROWS; i++) {
-    const l = band(bytes[4 * STRIPS_OFFSET + 2 * i]), r = band(bytes[4 * STRIPS_OFFSET + 2 * i + 1]);
+    const l = band(bytes[4 * LEGACY_STRIPS_OFFSET + 2 * i]), r = band(bytes[4 * LEGACY_STRIPS_OFFSET + 2 * i + 1]);
     if (r > l) strips.push(quad(low + i * step - CUTOUT_SEAM_PAD, low + (i + 1) * step + CUTOUT_SEAM_PAD, l, r, l, r));
   }
-  const center: CutoutPoint = [bytes[4 * STAR_OFFSET + 16] / 255, bytes[4 * STAR_OFFSET + 17] / 255];
+  const center: CutoutPoint = [bytes[4 * LEGACY_STAR_OFFSET + 16] / 255, bytes[4 * LEGACY_STAR_OFFSET + 17] / 255];
   const rim = STAR_AXES.map(([x, y], i): CutoutPoint => {
-    const radius = bytes[4 * STAR_OFFSET + i] * STAR_RADIUS_UV / 255;
+    const radius = bytes[4 * LEGACY_STAR_OFFSET + i] * STAR_RADIUS_UV / 255;
     return [center[0] + x * radius, center[1] + y * radius];
   });
   return {
-    tangram, strips, far1: [[[far(0), far(1)], [far(2), far(3)], [far(4), far(5)]]],
+    tangram: CARD_SHAPE, strips, far1: [[[far(0), far(1)], [far(2), far(3)], [far(4), far(5)]]],
     star: rim.map((p, i) => [center, p, rim[(i + 1) % STAR_RAYS]]), card: CARD_SHAPE,
   };
 }
@@ -160,6 +362,7 @@ export function polygonArea(poly: CutoutPolygon) {
 
 // Each block holds a 16-bit alpha mask followed by minimum and maximum depth bytes.
 export function validateAtlasCertificate(alpha: Uint8Array, depth: Uint8Array, certificate: Uint8Array) {
+  if (alpha.length !== ATLAS_SIZE ** 2 * 4 || depth.length !== alpha.length) throw Error('Invalid live atlas size.');
   if (certificate.length !== CERT_SIZE ** 2 * 4) throw Error('Invalid atlas certificate size.');
   const valid = new Uint8Array((ATLAS_SIZE / TILE_SIZE) ** 2).fill(1);
   const tiles = ATLAS_SIZE / TILE_SIZE;
@@ -182,4 +385,167 @@ export function validateAtlasCertificate(alpha: Uint8Array, depth: Uint8Array, c
     }
   }
   return valid;
+}
+
+export const FINE_ALPHA_CAPS = [0, 46, 92, 255] as const;
+
+export interface FineAlphaBlock {
+  blockId: number;
+  codes: ArrayLike<number>;
+}
+
+export interface FineDepthBlock {
+  blockId: number;
+  mode: 0 | 1;
+  bounds: ArrayLike<number>;
+}
+
+function fineAtlasDimensions(grid: number, tileSize: number) {
+  if (!Number.isSafeInteger(grid) || grid < 1 || !Number.isSafeInteger(tileSize)
+    || tileSize < ATLAS_CERT_BLOCK || tileSize % ATLAS_CERT_BLOCK !== 0) throw Error('Invalid fine atlas dimensions.');
+  const size = grid * tileSize;
+  if (!Number.isSafeInteger(size ** 2 * 4)) throw Error('Fine atlas dimensions exceed supported range.');
+  const blocksPerSide = tileSize / ATLAS_CERT_BLOCK;
+  return { size, blocksPerSide, blocksPerTile: blocksPerSide ** 2, blockCount: (size / ATLAS_CERT_BLOCK) ** 2 };
+}
+
+function depthPayloadLength(mode: number): number {
+  if (mode === 0) return 8;
+  if (mode === 1) return 32;
+  throw Error('Invalid fine atlas depth mode.');
+}
+
+function validateDepthBounds(mode: number, bounds: ArrayLike<number>) {
+  if (bounds.length !== depthPayloadLength(mode)) throw Error('Invalid fine atlas depth payload size.');
+  for (let i = 0; i < bounds.length; i += 2) {
+    const lo = bounds[i], hi = bounds[i + 1];
+    if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo < 0 || hi > 255 || (lo > hi && (lo !== 255 || hi !== 0))) {
+      throw Error('Invalid fine atlas depth interval.');
+    }
+  }
+}
+
+export function encodeFineAtlasCertificate({ grid, tileSize, fineAlpha, fineDepth }: {
+  grid: number; tileSize: number; fineAlpha: readonly FineAlphaBlock[]; fineDepth: readonly FineDepthBlock[];
+}): FineAtlasCertificate {
+  const { blockCount } = fineAtlasDimensions(grid, tileSize);
+  function encode<T extends { blockId: number }>(blocks: readonly T[], writePayload: (block: T, bytes: number[]) => void) {
+    const bytes: number[] = [];
+    let prev = -1;
+    for (const block of [...blocks].sort((a, b) => a.blockId - b.blockId)) {
+      const { blockId } = block;
+      if (!Number.isSafeInteger(blockId) || blockId <= prev || blockId >= blockCount) throw Error('Invalid fine atlas block ID.');
+      let delta = blockId - prev;
+      while (delta >= 128) {
+        bytes.push((delta % 128) + 128);
+        delta = Math.floor(delta / 128);
+      }
+      bytes.push(delta);
+      writePayload(block, bytes);
+      prev = blockId;
+    }
+    return btoa(bytes.map(byte => String.fromCharCode(byte)).join(''));
+  }
+  const fineAlphaBase64 = encode(fineAlpha, ({ codes }, bytes) => {
+    if (codes.length !== 16) throw Error('Invalid fine atlas alpha payload size.');
+    for (let i = 0; i < 16; i += 4) {
+      let packed = 0;
+      for (let j = 0; j < 4; j++) {
+        const code = codes[i + j];
+        if (!Number.isInteger(code) || code < 0 || code > 3) throw Error('Invalid fine atlas alpha code.');
+        packed |= code << (2 * j);
+      }
+      bytes.push(packed);
+    }
+  });
+  const fineDepthBase64 = encode(fineDepth, ({ mode, bounds }, bytes) => {
+    validateDepthBounds(mode, bounds);
+    bytes.push(mode, ...Array.from(bounds));
+  });
+  return { version: 1, grid, tileSize, blockSize: ATLAS_CERT_BLOCK, fineAlphaBlockCount: fineAlpha.length,
+    fineAlphaBase64, fineDepthBlockCount: fineDepth.length, fineDepthBase64 };
+}
+
+export function decodeFineAtlasCertificate(cert: FineAtlasCertificate): {
+  fineAlpha: FineAlphaBlock[]; fineDepth: FineDepthBlock[]; byteLength: number;
+} {
+  if (!cert || cert.version !== 1 || cert.blockSize !== ATLAS_CERT_BLOCK) throw Error('Invalid fine atlas certificate version or block size.');
+  const { blockCount } = fineAtlasDimensions(cert.grid, cert.tileSize);
+  let byteLength = 0;
+  function decode<T>(base64: string, count: number, minBytes: number,
+    readPayload: (blockId: number, bytes: Uint8Array, offset: number) => [T, number]): T[] {
+    if (typeof base64 !== 'string') throw Error('Invalid fine atlas base64 payload.');
+    const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+    if (!Number.isSafeInteger(count) || count < 0 || count > blockCount || count * minBytes > bytes.length) {
+      throw Error('Invalid fine atlas block count.');
+    }
+    const blocks: T[] = [];
+    let offset = 0, blockId = -1;
+    for (let i = 0; i < count; i++) {
+      let delta = 0, place = 1, digit: number;
+      do {
+        if (offset >= bytes.length || place > blockCount) throw Error('Invalid fine atlas block delta.');
+        digit = bytes[offset++];
+        delta += (digit & 127) * place;
+        place *= 128;
+      } while (digit >= 128);
+      if (digit === 0 || delta >= blockCount - blockId) throw Error('Invalid fine atlas block delta.');
+      blockId += delta;
+      const [block, length] = readPayload(blockId, bytes, offset);
+      blocks.push(block);
+      offset += length;
+    }
+    if (offset !== bytes.length) throw Error('Unexpected fine atlas payload length.');
+    byteLength += bytes.length;
+    return blocks;
+  }
+  const fineAlpha = decode<FineAlphaBlock>(cert.fineAlphaBase64, cert.fineAlphaBlockCount, 5, (blockId, bytes, offset) => {
+    if (offset + 4 > bytes.length) throw Error('Truncated fine atlas alpha payload.');
+    const codes = Uint8Array.from({ length: 16 }, (_, i) => (bytes[offset + (i >> 2)] >> (2 * (i & 3))) & 3);
+    return [{ blockId, codes }, 4];
+  });
+  const fineDepth = decode<FineDepthBlock>(cert.fineDepthBase64, cert.fineDepthBlockCount, 10, (blockId, bytes, offset) => {
+    const mode = bytes[offset] as FineDepthBlock['mode'];
+    const length = depthPayloadLength(mode);
+    const bounds = bytes.subarray(offset + 1, offset + 1 + length);
+    validateDepthBounds(mode, bounds);
+    return [{ blockId, mode, bounds }, 1 + length];
+  });
+  return { fineAlpha, fineDepth, byteLength };
+}
+
+export function validateLiveFineAtlasCertificate(cert: FineAtlasCertificate, rgba: Uint8Array, depthRgba: Uint8Array):
+  { valid: boolean; reason?: string; checkedAlphaBlocks: number; checkedDepthBlocks: number } {
+  let checkedAlphaBlocks = 0, checkedDepthBlocks = 0;
+  const fail = (reason: string) => ({ valid: false, reason, checkedAlphaBlocks, checkedDepthBlocks });
+  try {
+    const { fineAlpha, fineDepth } = decodeFineAtlasCertificate(cert);
+    const { size, blocksPerSide, blocksPerTile } = fineAtlasDimensions(cert.grid, cert.tileSize);
+    if (rgba.length !== size ** 2 * 4 || depthRgba.length !== rgba.length) return fail('Invalid live fine atlas size.');
+    const pixelAt = (blockId: number, i: number) => {
+      const tile = Math.floor(blockId / blocksPerTile), block = blockId % blocksPerTile;
+      const x = (tile % cert.grid) * cert.tileSize + (block % blocksPerSide) * 4 + (i & 3);
+      const y = Math.floor(tile / cert.grid) * cert.tileSize + Math.floor(block / blocksPerSide) * 4 + (i >> 2);
+      return (y * size + x) * 4 + 3;
+    };
+    for (const { blockId, codes } of fineAlpha) {
+      for (let i = 0; i < 16; i++) {
+        if (rgba[pixelAt(blockId, i)] > FINE_ALPHA_CAPS[codes[i]]) return fail(`Fine atlas alpha exceeded in block ${blockId}, texel ${i}.`);
+      }
+      checkedAlphaBlocks++;
+    }
+    for (const { blockId, mode, bounds } of fineDepth) {
+      for (let i = 0; i < 16; i++) {
+        const j = 2 * (mode === 0 ? ((i >> 2) & 2) + ((i >> 1) & 1) : i);
+        const lo = bounds[j], hi = bounds[j + 1];
+        if (lo === 255 && hi === 0) continue;
+        const depth = depthRgba[pixelAt(blockId, i)];
+        if (depth < lo || depth > hi) return fail(`Fine atlas depth exceeded in block ${blockId}, texel ${i}.`);
+      }
+      checkedDepthBlocks++;
+    }
+    return { valid: true, checkedAlphaBlocks, checkedDepthBlocks };
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
 }

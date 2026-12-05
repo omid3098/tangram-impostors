@@ -1,10 +1,10 @@
+import type { EngineSnapshot, LanguageId } from '../core/types';
 import {
-  CUTOUT_ROW_COUNT,
-  TANGRAM_LUT_WIDTH,
-  type EngineSnapshot,
-  type LanguageId,
-} from '../core/types';
-import { formatInt, getStrings } from './i18n';
+  DEFAULT_FAR_LUT_BYTES,
+  DEFAULT_TANGRAM_LUT_BYTES,
+  formatInt,
+  getStrings,
+} from './i18n';
 
 export type ActiveSheet = 'none' | 'pipeline' | 'diagnostics';
 
@@ -238,7 +238,7 @@ export function createSheets(options: {
 
   function render(): void {
     const snap = lastSnapshot;
-    const t = getStrings(lastLang, snap?.lutBytes.tangram);
+    const t = getStrings(lastLang, snap?.lutBytes.tangram, snap?.lutBytes.far);
     setTextIfChanged(closeBtn, t.actions.close);
 
     if (activeSheet === 'pipeline') {
@@ -268,14 +268,13 @@ export function createSheets(options: {
     setTextIfChanged(rowNormal[1], t.pipeline.assetNormalSpec);
     setTextIfChanged(rowNormal[2], t.pipeline.assetNormalSize);
 
-    const tangramBytes = snap
-      ? snap.lutBytes.tangram
-      : CUTOUT_ROW_COUNT * TANGRAM_LUT_WIDTH * 4;
+    const tangramBytes = snap ? snap.lutBytes.tangram : DEFAULT_TANGRAM_LUT_BYTES;
+    const farBytes = snap ? snap.lutBytes.far : DEFAULT_FAR_LUT_BYTES;
     const sourceTris = snap ? snap.sourceTriangleCount : 5274;
 
     setTextIfChanged(rowLut[0], t.pipeline.assetTangramLut);
     setTextIfChanged(rowLut[1], t.pipeline.assetTangramLutSpec);
-    setTextIfChanged(rowLut[2], t.pipeline.assetTangramLutSize(tangramBytes));
+    setTextIfChanged(rowLut[2], t.pipeline.assetTangramLutSize(tangramBytes, farBytes));
 
     setTextIfChanged(rowMeshes[0], t.pipeline.assetMeshes);
     setTextIfChanged(rowMeshes[1], t.pipeline.assetMeshesSpec(sourceTris));
@@ -283,6 +282,7 @@ export function createSheets(options: {
 
     setTextIfChanged(coverageTitle, t.pipeline.coverageHeading);
     const cov = snap?.coverage;
+    const quality = snap?.cutoutQuality ?? snap?.tangramQuality;
     const tangram6Cut = cov?.tangram6CutoffPx ?? 0;
     const far1Cut = cov?.tangramFar1CutoffPx ?? 0;
     setTextIfChanged(
@@ -293,6 +293,7 @@ export function createSheets(options: {
         tangram6Cut,
         far1Cut,
         cov?.totalOpaqueReferencePx ?? 0,
+        quality?.certifiedModes,
       ),
     );
     cutoffTangram.classList.toggle('is-accent', tangram6Cut === 0);
@@ -316,9 +317,11 @@ export function createSheets(options: {
     if (snap?.tangramFallbackActive) {
       qualityMarginEl.hidden = false;
       qualityMarginEl.classList.remove('is-accent');
-      setTextIfChanged(qualityMarginEl, t.pipeline.qualityFallback);
+      setTextIfChanged(
+        qualityMarginEl,
+        t.pipeline.qualityFallback(snap.tangramFallbackReason),
+      );
     } else {
-      const quality = snap?.tangramQuality;
       const hasQuality = Boolean(quality && quality.totalRows > 0);
       qualityMarginEl.hidden = !hasQuality;
       if (quality && hasQuality) {
@@ -335,11 +338,15 @@ export function createSheets(options: {
 
     // Diagnostics sheet copy & live method-aware readout
     const methodKey = snap?.state.singleMethod ?? 'tangram';
-    const tangramQuads = snap?.tangramActiveQuads ?? 3;
-    const methodActiveTris =
-      methodKey === 'tangram'
-        ? (snap?.tangramActiveTriangles ?? snap?.activeTriangles)
-        : snap?.activeTriangles;
+    const isTangram = methodKey === 'tangram';
+    const methodActiveTris = isTangram
+      ? (snap?.tangramActiveTriangles ?? snap?.activeTriangles)
+      : snap?.activeTriangles;
+    const methodFallback = isTangram
+      ? Boolean(snap?.tangramFallbackActive)
+      : Boolean(snap?.cutoutFallback);
+    const tangramReason = isTangram ? snap?.tangramFallbackReason : undefined;
+
     setTextIfChanged(diagAtlasRow.title, t.diagnostics.atlas);
     setTextIfChanged(diagCutoutRow.title, t.diagnostics.cutout);
     setTextIfChanged(diagWasteRow.title, t.diagnostics.waste);
@@ -350,9 +357,9 @@ export function createSheets(options: {
       t.diagnostics.cutoutDesc(
         methodKey,
         sourceTris,
-        tangramQuads,
         methodActiveTris,
-        snap?.cutoutFallback,
+        methodFallback,
+        tangramReason,
       ),
     );
     setTextIfChanged(diagWasteRow.desc, t.diagnostics.wasteDesc(methodKey));
@@ -377,7 +384,8 @@ export function createSheets(options: {
           methodActiveTris ?? snap.activeTriangles,
           activePct,
           snap.currentShadedPct.treeFill,
-          methodKey === 'tangram' ? tangramQuads : undefined,
+          isTangram,
+          methodFallback,
         ),
       );
     } else {

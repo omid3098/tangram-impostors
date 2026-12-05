@@ -2,7 +2,9 @@ import * as THREE from 'three';
 import { createProceduralTree } from './trees';
 import {
   ATLAS_CELLS, ATLAS_GRID, ATLAS_SIZE, CUTOUT_CELLS, CUTOUT_FALLBACK, CUTOUT_FAR, CUTOUT_HORIZON_TIER_ROWS,
-  CUTOUT_MIN_SIN, CUTOUT_NEAR, CUTOUT_TRI_COUNT, CUTOUT_UPPER_ROWS, CUTOUT_VIEW_EPSILON, TILE_SIZE, TILE_GUTTER,
+  CUTOUT_MIN_SIN, CUTOUT_NEAR, CUTOUT_SUBDIV, CUTOUT_TRI_COUNT, CUTOUT_UPPER_ROWS, CUTOUT_VIEW_EPSILON,
+  LEGACY_CUTOUT_CELLS, TANGRAM_HORIZON_ROWS_PER_TIER, TANGRAM_TOTAL_ROWS, TANGRAM_UPPER_ROWS,
+  TANGRAM_UPPER_ROWS_PER_TIER, TILE_SIZE, TILE_GUTTER,
 } from './types';
 import type { SpeciesId, ViewSelection } from './types';
 
@@ -44,8 +46,8 @@ export function uprightCardBasis(n: THREE.Vector3) {
 
 function isHemiBasisVertex(u: number, v: number): boolean {
   const x = u - v;
-  const z = u + v - CUTOUT_CELLS;
-  const y = CUTOUT_CELLS - Math.abs(x) - Math.abs(z);
+  const z = u + v - LEGACY_CUTOUT_CELLS;
+  const y = LEGACY_CUTOUT_CELLS - Math.abs(x) - Math.abs(z);
   return y >= 0 && y * y >= 3 * (x * x + z * z);
 }
 
@@ -57,32 +59,33 @@ export function isHemiBasisSubTri(subX: number, subY: number, upper: boolean): b
 export function isHemiBasisRow(row: number): boolean {
   if (row < 0 || row >= CUTOUT_UPPER_ROWS) return false;
   const sub = row % CUTOUT_TRI_COUNT;
-  return isHemiBasisSubTri((sub >> 1) % CUTOUT_CELLS, Math.floor((sub >> 1) / CUTOUT_CELLS), (sub & 1) !== 0);
+  return isHemiBasisSubTri((sub >> 1) % LEGACY_CUTOUT_CELLS, Math.floor((sub >> 1) / LEGACY_CUTOUT_CELLS), (sub & 1) !== 0);
 }
 
 export function geometryCardBasisForRow(row: number, n: THREE.Vector3): ReturnType<typeof hemiOctaBasis> {
   return isHemiBasisRow(row) ? hemiOctaBasis(n) : uprightCardBasis(n);
 }
 
-export function selectViewTriangle(dir: THREE.Vector3): ViewSelection {
+export function selectViewTriangle(dir: THREE.Vector3, subdiv: 2 | 4 = 2): ViewSelection {
   let cellX: number, cellY: number, fx: number, fy: number, upperTri: boolean;
   const x = Math.fround(dir.x), z = Math.fround(dir.z);
   if (Math.fround(dir.y) < 0 && (x || z)) {
     const edge = perimeterEdge(x, z);
     const sum = Math.fround(Math.abs(x) + Math.abs(z));
-    const scaled = Math.fround(perimeterComponent(edge, x, z) * CUTOUT_CELLS);
-    const seg = perimeterSegment(scaled, sum);
-    const cell = seg >> 1;
-    const start = Math.fround(2 * cell * sum);
-    const end = Math.fround(2 * (cell + 1) * sum);
-    const frac = scaled === Math.fround(seg * sum) ? (seg & 1) * 0.5 : scaled === end ? 1
-      : THREE.MathUtils.clamp(Math.fround(Math.fround(scaled - start) / (2 * sum)), 0, 1);
+    const cells = subdiv * ATLAS_CELLS;
+    const scaled = Math.fround(perimeterComponent(edge, x, z) * cells);
+    const seg = perimeterSegment(scaled, sum, cells);
+    const cell = subdiv === CUTOUT_SUBDIV ? seg >> 2 : seg >> 1;
+    const start = Math.fround(subdiv * cell * sum);
+    const end = Math.fround(subdiv * (cell + 1) * sum);
+    const frac = scaled === Math.fround(seg * sum) ? (seg & (subdiv - 1)) / subdiv : scaled === end ? 1
+      : THREE.MathUtils.clamp(Math.fround(Math.fround(scaled - start) / (subdiv * sum)), 0, 1);
     const last = ATLAS_CELLS - 1;
     cellX = edge === 1 ? last : edge === 3 ? 0 : cell;
     cellY = edge === 0 ? 0 : edge === 2 ? last : cell;
     fx = edge === 1 ? 1 : edge === 3 ? 0 : frac;
     fy = edge === 0 ? 0 : edge === 2 ? 1 : frac;
-    upperTri = (edge === 2 && scaled < Math.fround(CUTOUT_CELLS * sum)) || (edge === 3 && scaled > 0);
+    upperTri = (edge === 2 && scaled < Math.fround(cells * sum)) || (edge === 3 && scaled > 0);
   } else {
     const uv = dirToOctUV(dir);
     const gridU = uv.x * ATLAS_CELLS, gridV = uv.y * ATLAS_CELLS;
@@ -121,10 +124,14 @@ export function selectViewTriangle(dir: THREE.Vector3): ViewSelection {
 }
 
 export function cutoutRowAt(u: number, v: number, distance: number) {
-  const x = Math.min(Math.floor(u), CUTOUT_CELLS - 1);
-  const y = Math.min(Math.floor(v), CUTOUT_CELLS - 1);
-  return (y * CUTOUT_CELLS + x) * 2 + Number(u - x < v - y)
+  return subgridTriangleAt(u, v, LEGACY_CUTOUT_CELLS)
     + (distance < CUTOUT_FAR - CUTOUT_VIEW_EPSILON ? CUTOUT_TRI_COUNT : 0);
+}
+
+function subgridTriangleAt(u: number, v: number, cells: number) {
+  const x = Math.min(Math.floor(u), cells - 1);
+  const y = Math.min(Math.floor(v), cells - 1);
+  return (y * cells + x) * 2 + Number(u - x < v - y);
 }
 
 function perimeterEdge(x: number, z: number) {
@@ -142,12 +149,12 @@ function perimeterComponent(edge: number, x: number, z: number) {
   return edge === 0 ? x : edge === 3 ? -x : z;
 }
 
-function perimeterSegment(scaled: number, sum: number) {
+function perimeterSegment(scaled: number, sum: number, cells: number) {
   // Match the shader's Float32 product comparisons at exact seams.
   let seg = 0;
-  for (let step = 8; step > 0; step >>= 1) {
+  for (let step = cells === CUTOUT_CELLS ? 16 : 8; step > 0; step >>= 1) {
     const next = seg + step;
-    if (next < CUTOUT_CELLS && scaled >= Math.fround(next * sum)) seg = next;
+    if (next < cells && scaled >= Math.fround(next * sum)) seg = next;
   }
   return seg;
 }
@@ -164,8 +171,8 @@ export function horizonCutoutRow(x: number, y: number, z: number, distance: numb
   if (distance < CUTOUT_NEAR - CUTOUT_VIEW_EPSILON || sum <= 1e-8
     || y / Math.hypot(x, y, z) < CUTOUT_MIN_SIN - CUTOUT_VIEW_EPSILON) return CUTOUT_FALLBACK;
   const edge = perimeterEdge(x, z);
-  const seg = perimeterSegment(Math.fround(perimeterComponent(edge, x, z) * CUTOUT_CELLS), sum);
-  return CUTOUT_UPPER_ROWS + (distance < CUTOUT_FAR - CUTOUT_VIEW_EPSILON ? CUTOUT_HORIZON_TIER_ROWS : 0) + edge * CUTOUT_CELLS + seg;
+  const seg = perimeterSegment(Math.fround(perimeterComponent(edge, x, z) * LEGACY_CUTOUT_CELLS), sum, LEGACY_CUTOUT_CELLS);
+  return CUTOUT_UPPER_ROWS + (distance < CUTOUT_FAR - CUTOUT_VIEW_EPSILON ? CUTOUT_HORIZON_TIER_ROWS : 0) + edge * LEGACY_CUTOUT_CELLS + seg;
 }
 
 export function selectCutoutRow(view: ViewSelection, dir: THREE.Vector3, distance: number) {
@@ -173,12 +180,56 @@ export function selectCutoutRow(view: ViewSelection, dir: THREE.Vector3, distanc
   return distance < CUTOUT_NEAR - CUTOUT_VIEW_EPSILON ? CUTOUT_FALLBACK : cutoutRowAt(view.gridU * 2, view.gridV * 2, distance);
 }
 
+export function selectTangramRow(dir: readonly [number, number, number], distanceR: number):
+  { rowIndex: number; tier: 0 | 1; isHorizon: boolean; legacyRowIndex: number } {
+  const tier = distanceR < CUTOUT_FAR - CUTOUT_VIEW_EPSILON ? 1 : 0;
+  const [dx, dy, dz] = dir;
+  const y = Math.fround(dy);
+  const isHorizon = y < 0;
+  let rowIndex = TANGRAM_TOTAL_ROWS;
+  if (dir.every(Number.isFinite) && (dx || dy || dz) && distanceR >= CUTOUT_NEAR - CUTOUT_VIEW_EPSILON) {
+    // Keep both upper tiers before the horizon tiers, as in the legacy payload.
+    if (isHorizon) {
+      const x = Math.fround(dx), z = Math.fround(dz);
+      const sum = Math.fround(Math.abs(x) + Math.abs(z));
+      if (sum > 1e-8 && y / Math.hypot(x, y, z) >= CUTOUT_MIN_SIN - CUTOUT_VIEW_EPSILON) {
+        const edge = perimeterEdge(x, z);
+        const scaled = Math.fround(perimeterComponent(edge, x, z) * CUTOUT_CELLS);
+        rowIndex = TANGRAM_UPPER_ROWS + tier * TANGRAM_HORIZON_ROWS_PER_TIER + edge * CUTOUT_CELLS
+          + perimeterSegment(scaled, sum, CUTOUT_CELLS);
+      }
+    } else {
+      const uv = dirToOctUV(new THREE.Vector3(dx, Math.max(0, dy), dz));
+      rowIndex = tier * TANGRAM_UPPER_ROWS_PER_TIER
+        + subgridTriangleAt(uv.x * CUTOUT_CELLS, uv.y * CUTOUT_CELLS, CUTOUT_CELLS);
+    }
+  }
+  return { rowIndex, tier, isHorizon, legacyRowIndex: legacyCutoutRowForTangram(rowIndex) };
+}
+
+export function legacyCutoutRowForTangram(rowIndex: number): number {
+  if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= TANGRAM_TOTAL_ROWS) return CUTOUT_FALLBACK;
+  if (rowIndex >= TANGRAM_UPPER_ROWS) {
+    return CUTOUT_UPPER_ROWS + ((rowIndex - TANGRAM_UPPER_ROWS) >> 1);
+  }
+  const tier = Number(rowIndex >= TANGRAM_UPPER_ROWS_PER_TIER);
+  const sub = rowIndex % TANGRAM_UPPER_ROWS_PER_TIER;
+  const x = (sub >> 1) % CUTOUT_CELLS, y = Math.floor((sub >> 1) / CUTOUT_CELLS);
+  // When the child cell straddles the parent's diagonal, its own diagonal resolves the tie.
+  const upper = (x & 1) === (y & 1) ? sub & 1 : Number((x & 1) < (y & 1));
+  return tier * CUTOUT_TRI_COUNT + 2 * ((y >> 1) * LEGACY_CUTOUT_CELLS + (x >> 1)) + upper;
+}
+
+export function isHemiBasisTangramRow(rowIndex: number): boolean {
+  return isHemiBasisRow(legacyCutoutRowForTangram(rowIndex));
+}
+
 export function horizonRowSegment(row: number) {
   const i = (row - CUTOUT_UPPER_ROWS) % CUTOUT_HORIZON_TIER_ROWS;
-  const edge = Math.floor(i / CUTOUT_CELLS), seg = i % CUTOUT_CELLS;
+  const edge = Math.floor(i / LEGACY_CUTOUT_CELLS), seg = i % LEGACY_CUTOUT_CELLS;
   return {
-    start: perimeterUV(edge, seg / CUTOUT_CELLS),
-    end: perimeterUV(edge, (seg + 1) / CUTOUT_CELLS),
+    start: perimeterUV(edge, seg / LEGACY_CUTOUT_CELLS),
+    end: perimeterUV(edge, (seg + 1) / LEGACY_CUTOUT_CELLS),
     near: row >= CUTOUT_UPPER_ROWS + CUTOUT_HORIZON_TIER_ROWS,
   };
 }
@@ -191,11 +242,33 @@ export function cutoutRowView(row: number) {
     return { vertices: [], ...selectViewTriangle(direction) };
   }
   const sub = row % CUTOUT_TRI_COUNT;
-  const x = (sub >> 1) % CUTOUT_CELLS, y = Math.floor((sub >> 1) / CUTOUT_CELLS);
+  return upperRowView(sub, LEGACY_CUTOUT_CELLS);
+}
+
+function upperRowView(sub: number, cells: number) {
+  const x = (sub >> 1) % cells, y = Math.floor((sub >> 1) / cells);
   const upper = (sub & 1) !== 0;
   const vertices = upper ? [[x, y], [x + 1, y + 1], [x, y + 1]] : [[x, y], [x + 1, y], [x + 1, y + 1]];
-  const direction = octUVToDir((x + (upper ? 1 : 2) / 3) / CUTOUT_CELLS, (y + (upper ? 2 : 1) / 3) / CUTOUT_CELLS);
+  const direction = octUVToDir((x + (upper ? 1 : 2) / 3) / cells, (y + (upper ? 2 : 1) / 3) / cells);
   return { vertices, ...selectViewTriangle(direction) };
+}
+
+export function tangramRowView(rowIndex: number): ReturnType<typeof cutoutRowView> {
+  if (rowIndex < TANGRAM_UPPER_ROWS) return upperRowView(rowIndex % TANGRAM_UPPER_ROWS_PER_TIER, CUTOUT_CELLS);
+  const { start, end } = tangramHorizonRowSegment(rowIndex);
+  const { x: u, y: v } = start.lerp(end, 0.5);
+  return { vertices: [], ...selectViewTriangle(new THREE.Vector3(u - v, -1, u + v - 1), CUTOUT_SUBDIV) };
+}
+
+export function tangramHorizonRowSegment(rowIndex: number): { start: THREE.Vector2; end: THREE.Vector2; near: boolean } {
+  const offset = rowIndex - TANGRAM_UPPER_ROWS;
+  const i = offset % TANGRAM_HORIZON_ROWS_PER_TIER;
+  const edge = Math.floor(i / CUTOUT_CELLS), seg = i % CUTOUT_CELLS;
+  return {
+    start: perimeterUV(edge, seg / CUTOUT_CELLS),
+    end: perimeterUV(edge, (seg + 1) / CUTOUT_CELLS),
+    near: offset >= TANGRAM_HORIZON_ROWS_PER_TIER,
+  };
 }
 
 function atlasTexture(bytes: Uint8Array<ArrayBuffer>) {
