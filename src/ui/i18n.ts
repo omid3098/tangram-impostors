@@ -111,11 +111,11 @@ function formatTangramLutSpec(tangramBytes: number, farBytes: number, lang: Lang
   const tRaw = `${TANGRAM_LUT_WIDTH}×${tRows}`;
   const fRaw = `${FAR_LUT_WIDTH}×${fRows}`;
   if (lang === 'fa') {
-    return `${isoToken(`${tRaw}+${fRaw}`, 'fa')} تکسل (شبکهٔ ${isoToken(`${CUTOUT_CELLS}×${CUTOUT_CELLS}`, 'fa')}، ${isoToken('۳–۶', 'fa')} مثلث)`;
+    return `${isoToken(`${tRaw}+${fRaw}`, 'fa')} (${isoToken(`${CUTOUT_CELLS}×${CUTOUT_CELLS}`, 'fa')}، ${isoToken('۳–۶', 'fa')} مثلث)`;
   }
   const tDims = isoToken(tRaw, 'en');
   const fDims = isoToken(fRaw, 'en');
-  return `${tDims} + ${fDims} texels (${CUTOUT_CELLS}×${CUTOUT_CELLS} grid, 3–6 tris)`;
+  return `${tDims} + ${fDims} (${CUTOUT_CELLS}×${CUTOUT_CELLS}, 3–6 tris)`;
 }
 
 /** Condense raw WebGL UNMASKED_RENDERER_WEBGL strings into a clean short display name. */
@@ -739,7 +739,7 @@ const EN_STRINGS: Strings = {
   },
   titleSingle: 'Folding Cutout Trees',
   thesisSingle: (sourceTris) =>
-    `64 photos replace ${formatInt(sourceTris, 'en')} triangles. 3–6 near, 1 far away.`,
+    `64 photos, not ${formatInt(sourceTris, 'en')} tris. 3–6 near, 1 far.`,
   titleForest: '50,000-Tree Forest',
   thesisForest:
     '3–6 tris near, 1 far — compare triangles and real draw time.',
@@ -747,9 +747,9 @@ const EN_STRINGS: Strings = {
   bars: {
     headingMetric: 'Shaded area',
     microHint: 'Lower means less GPU work',
-    microHintShort: 'Lower means less GPU work',
+    microHintShort: 'Lower is faster',
     floorNote: (floorPct, fallbackReason = 'none') => {
-      const base = `Green line: actual tree (${formatPct(floorPct, 'en')})`;
+      const base = `Green line: tree (${formatPct(floorPct, 'en')})`;
       if (fallbackReason === 'mode') {
         return `${base} · 2-tri card while Blend/Parallax off`;
       }

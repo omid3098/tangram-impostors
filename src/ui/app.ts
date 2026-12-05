@@ -1381,7 +1381,7 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
     mobileSingleRadios.hidden = !isSingle;
     mobileForestRadios.hidden = isSingle;
 
-    diagStrip.hidden = !isSingle || activeSheet === 'diagnostics';
+    diagStrip.hidden = !isSingle || activeSheet !== 'none';
     forestHintBar.hidden = isSingle;
     if (!isSingle) {
       if (state.forestElevationDeg === null) {

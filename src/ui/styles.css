@@ -29,6 +29,9 @@
   --bar-track: rgba(148, 163, 184, 0.14);
   --bar-other: #64748b;
   --bar-floor: #a3e635;
+  --bar-active-bg: rgba(45, 212, 191, 0.06);
+  --bar-active-border: rgba(45, 212, 191, 0.24);
+  --bar-accent-fill: #0d9488;
   --mesh-canopy: #65a30d;
   --mesh-trunk: #925c39;
   --mesh-wire: rgba(94, 234, 212, 0.6);
@@ -80,6 +83,9 @@
     --bar-track: rgba(15, 23, 42, 0.08);
     --bar-other: #94a3b8;
     --bar-floor: #4d7c0f;
+    --bar-active-bg: var(--accent-soft);
+    --bar-active-border: var(--accent-border);
+    --bar-accent-fill: var(--accent);
     --mesh-canopy: #4d7c0f;
     --mesh-trunk: #7c4d2f;
     --mesh-wire: rgba(15, 118, 110, 0.55);
@@ -126,6 +132,9 @@
   --bar-track: rgba(15, 23, 42, 0.08);
   --bar-other: #94a3b8;
   --bar-floor: #4d7c0f;
+  --bar-active-bg: var(--accent-soft);
+  --bar-active-border: var(--accent-border);
+  --bar-accent-fill: var(--accent);
   --mesh-canopy: #4d7c0f;
   --mesh-trunk: #7c4d2f;
   --mesh-wire: rgba(15, 118, 110, 0.55);
@@ -683,8 +692,8 @@ button:disabled {
 }
 
 .bar-row.is-active {
-  background-color: var(--accent-soft);
-  border-color: var(--accent-border);
+  background-color: var(--bar-active-bg);
+  border-color: var(--bar-active-border);
 }
 
 .bar-name {
@@ -717,7 +726,7 @@ button:disabled {
 }
 
 .bar-fill.is-accent {
-  background-color: var(--accent);
+  background-color: var(--bar-accent-fill);
 }
 
 .bar-fill.is-tree {
@@ -1581,6 +1590,10 @@ button:disabled {
   .bar-row {
     grid-template-columns: 112px 1fr 44px;
     height: 32px;
+  }
+
+  .bar-track {
+    height: 8px;
   }
 
   .bar-name,
