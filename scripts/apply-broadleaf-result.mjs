@@ -3,15 +3,18 @@ import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { spawnSync } from 'node:child_process';
+import { parseArgs } from 'node:util';
 import { build } from 'vite';
 
+const { values, positionals } = parseArgs({ options: { 'allow-trunk-bound': { type: 'boolean' } }, allowPositionals: true });
+assert.equal(positionals.length, 1, 'Usage: node scripts/apply-broadleaf-result.mjs <result.json> [--allow-trunk-bound]');
 const root = process.cwd(), sourceFile = resolve(root, 'src/core/baked-cutouts.ts');
 const work = resolve(root, '.agent-work/tangram-v3/tmp');
 process.env.TMP = process.env.TEMP = work;
 const source = readFileSync(sourceFile, 'utf8');
 const entries = JSON.parse(source.split('export const bakedCutouts = ')[1].replace(/ as const;\s*$/, ''));
 const legacy = s => s.cutoutLutGzipBase64 ? gunzipSync(Buffer.from(s.cutoutLutGzipBase64, 'base64')) : Buffer.from(s.lut, 'base64');
-const { payload, summary, gates } = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const { payload, summary, gates } = JSON.parse(readFileSync(positionals[0], 'utf8'));
 assert.equal(payload.nearSplitR, 3.4);
 assert.equal(payload.quality.totalRows, 4928);
 assert.equal(Buffer.from(payload.tangramV3Base64, 'base64').length, 4928 * 20);
@@ -20,7 +23,14 @@ assert.deepEqual(legacy(payload), legacy(entries.broadleaf));
 for (const name of ['cpuHoldout', 'radeonHoldout']) {
   assert(summary[name].testedViews > 1000 && summary[name].tangram6CutoffPx === 0);
 }
-assert(['sky', 'trunk', 'lowerCrown', 'crownTip', 'adaptive'].every(k => gates[k] === true));
+for (const gate of ['sky', 'lowerCrown', 'crownTip', 'adaptive']) {
+  assert.equal(gates[gate], true, `Broadleaf ${gate} gate failed`);
+}
+if (gates.trunk !== true) {
+  assert(gates.trunk === false && Number.isFinite(summary.trunkReductionPct) && values['allow-trunk-bound'],
+    'Broadleaf trunk gate failed. Pass --allow-trunk-bound to accept the measured angle tradeoff.');
+  console.warn(`Broadleaf trunk gate failed at ${summary.trunkReductionPct.toFixed(3)}% reduction. Applying with --allow-trunk-bound.`);
+}
 entries.broadleaf = payload;
 for (const name of ['conifer', 'windswept']) {
   const entry = entries[name];

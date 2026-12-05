@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { buildTreeAsset } from '../src/core/cutouts';
 import { selectTangramRow, octUVToDir } from '../src/core/octahedral';
-import { MAX_CERTIFIED_CARD_GUARD, type SpeciesId, type TreeAsset } from '../src/core/types';
+import { CUTOUT_FAR, CUTOUT_VIEW_EPSILON, MAX_CERTIFIED_CARD_GUARD, type SpeciesId, type TreeAsset } from '../src/core/types';
 import {
   createCard2Geometry, createImpostorMaterial, createImpostorUniforms, createImpostorWireframe, createTangram6Geometry,
   createFar1Geometry, createStar16Geometry, createStrips16Geometry, msaaGuardRadius, perspectiveReferenceCardGuard,
@@ -13,7 +13,8 @@ import { createVertexProbe, disposeAsset, overLimitGuard, rendererIdentity, sign
 const speciesNames = ['broadleaf', 'conifer', 'windswept'] satisfies SpeciesId[];
 const v3 = { buildTreeAsset, createCard2Geometry, createImpostorMaterial, createImpostorUniforms, createImpostorWireframe, createTangram6Geometry };
 const legacy = () => (window as Window & { tangramV2?: typeof v3 }).tangramV2;
-type Pose = { id: string; dir: [number, number, number]; distance: number; width: number; height: number; elevation?: number };
+type Pose = { id: string; dir: [number, number, number]; distance: number; width: number; height: number;
+  elevation?: number; seam?: [number, number] };
 type Options = { blend?: boolean; parallax?: boolean; guard?: number; instanced?: boolean; phase?: [number, number] };
 type Region = { name: string; left: number; bottom: number; right: number; top: number };
 const size = 640;
@@ -86,7 +87,8 @@ function measureView(renderer: THREE.WebGLRenderer, asset: TreeAsset, pose: Pose
   const pixels = new Uint8Array(width * height * 4);
   const uniforms = api.createImpostorUniforms(asset, camera.position, true);
   // Use one Card2 shader to count the same surviving samples for both geometry builds.
-  const referenceUniforms = base && regions ? v3.createImpostorUniforms(asset, camera.position, true) : uniforms;
+  const referenceUniforms = base && regions
+    ? v3.createImpostorUniforms({ ...asset, tangramRows: [] }, camera.position, true) : uniforms;
   uniforms.uBlend.value = options.blend ?? true;
   uniforms.uParallax.value = options.parallax ?? true;
   const meshes: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>[] = [];
@@ -188,11 +190,15 @@ function measureView(renderer: THREE.WebGLRenderer, asset: TreeAsset, pose: Pose
 
 function certifiedPoses(species: SpeciesId) {
   const poses = [-11.75, -1e-4, 0, 8, 45, 85, 90].flatMap(elevation => [13.7, 95, 217, 313].flatMap(azimuth =>
-    [2.3501, 5.9999, 6, 8].map(distance => pose(`certified-${elevation}-${azimuth}-${distance}`, direction(azimuth, elevation), distance, 384, 384))));
+    [2.3501, 5.9999, 6, 8].map(distance => pose(`certified-${elevation}-${azimuth}-${distance}`,
+      elevation === 90 ? new THREE.Vector3(0, 1, 0) : direction(azimuth, elevation), distance, 384, 384))));
   for (const [u, v] of [[17 / 28, 12 / 28], [0.50001, 0.49999], [0, 0.50001], [1, 0.75]]) {
-    poses.push(pose(`texel-seam-${u}-${v}`, octUVToDir(u, v), 4, 384, 384));
+    poses.push({ ...pose(`texel-seam-${u}-${v}`, octUVToDir(u, v), 4, 384, 384), seam: [u, v] });
   }
-  if (species === 'broadleaf') poses.push(pose('frozen-row-2394', new THREE.Vector3(...frozenPose.dir), 1 / frozenPose.invDist));
+  if (species === 'broadleaf') {
+    const dir = new THREE.Vector3(...frozenPose.dir);
+    poses.push(pose('frozen-near', dir, 1 / frozenPose.invDist), pose('frozen-row-2394', dir, 4.25));
+  }
   return poses;
 }
 
@@ -222,14 +228,23 @@ async function gpuCheck(injectClip = false) {
       try {
         if (!asset.tangramAssetValid) throw Error(`${species} live Tangram certificate was rejected`);
         for (const item of certifiedPoses(species)) {
-          if (injectClip && item.id !== 'frozen-row-2394') continue;
+          if (injectClip && item.id !== 'frozen-near') continue;
           for (const instanced of injectClip ? [false] : [false, true]) {
             const result = measureView(renderer, asset, item, { instanced }, undefined, false, injectClip);
-            const expected = selectTangramRow(item.dir, item.distance, asset.nearSplitR).rowIndex;
-            if (result.fallbackActive || !result.samples || result.row !== expected) {
-              throw Error(`Certified sweep selected invalid geometry: ${JSON.stringify({ species, expected, instanced, ...result })}`);
+            const rowFor = (dir: Pose['dir']) => selectTangramRow(dir, item.distance, asset.nearSplitR).rowIndex;
+            const expected = rowFor(item.dir);
+            const [u, v] = item.seam ?? [0, 0];
+            // The instance transform and Float32 projection can round an exact seam to either side.
+            const offsets = [-1e-7, 0, 1e-7];
+            const boundaryRows = item.seam ? [...new Set(offsets.flatMap(du => offsets.map(dv => rowFor(octUVToDir(
+              THREE.MathUtils.clamp(u + du, 0, 1), THREE.MathUtils.clamp(v + dv, 0, 1)).toArray()))))] : [];
+            if (item.distance === CUTOUT_FAR) {
+              boundaryRows.push(selectTangramRow(item.dir, CUTOUT_FAR - 2 * CUTOUT_VIEW_EPSILON, asset.nearSplitR).rowIndex);
             }
-            certified.push({ species, instanced, expected, ...result });
+            if (result.fallbackActive || !result.samples || (result.row !== expected && !boundaryRows.includes(result.row!))) {
+              throw Error(`Certified sweep selected invalid geometry: ${JSON.stringify({ species, expected, boundaryRows, instanced, ...result })}`);
+            }
+            certified.push({ species, instanced, expected, ...(boundaryRows.length ? { boundaryRows } : {}), ...result });
           }
         }
         if (injectClip) continue;

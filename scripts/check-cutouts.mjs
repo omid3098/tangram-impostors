@@ -157,9 +157,10 @@ function verifyGpu(report) {
 function verifyForest(report) {
   verifyGpu(report);
   assert.deepEqual([...new Set(report.certified.map(item => item.species))].sort(), species);
-  const frozen = report.certified.filter(item => item.id === 'frozen-row-2394');
-  assert.equal(frozen.length, 2);
-  assert(frozen.every(item => item.row === item.expected && [2394, 4186].includes(item.row)));
+  for (const [id, row] of [['frozen-near', 4186], ['frozen-row-2394', 2394]]) {
+    const frozen = report.certified.filter(item => item.id === id);
+    assert.deepEqual(frozen.map(item => [item.instanced, item.row]), [[false, row], [true, row]]);
+  }
   for (const result of [...report.certified, ...report.fallback, ...report.controls]) {
     assert(result.samples > 0 && result.missingSamples === 0, JSON.stringify(result));
     assert(result.fallbackActive ? result.activeTriangles === 2 : [3, 4, 5, 6].includes(result.activeTriangles));
