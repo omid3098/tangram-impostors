@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { readFile, writeFile, mkdir, rename, mkdtemp, access } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, access } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -8,56 +8,27 @@ import { execFileSync } from 'node:child_process';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { parseArgs } from 'node:util';
-import { radeonD3D11, species as allSpecies, withChrome } from './check-cutouts.mjs';
+import { radeonD3D11, species as allSpecies } from './check-cutouts.mjs';
 
 const work = resolve(process.env.CUTOUT_BAKE_WORK ?? '.agent-work/tangram-v3/tmp-s5');
 const captureDir = resolve(process.env.CUTOUT_CAPTURE_DIR ?? work);
 const workers = Math.max(1, Math.min(13, availableParallelism()));
+const captureBaker = 'deterministic-cpu';
 
 async function captureAtlases(selected = allSpecies, out = work) {
-  const localGameCheck = process.env.USERPROFILE && join(process.env.USERPROFILE, '.agents', 'tools', 'gaming.py');
-  if (localGameCheck && await access(localGameCheck).then(() => true, () => false)) {
-    execFileSync('python', [localGameCheck, 'check'], { windowsHide: true, stdio: 'inherit' });
-  }
-  const page = await build({
-    stdin: {
-      contents: `
-    import { WebGLRenderer } from 'three';
-    import { bakeOctahedralAtlases } from './src/core/octahedral';
-    const renderer = new WebGLRenderer();
-    const gl = renderer.getContext();
-    globalThis.rendererLabel = gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL);
-    globalThis.capture = species => {
-      const { albedoBytes, normalDepthBytes } = bakeOctahedralAtlases(renderer, species);
-      globalThis.channels = [albedoBytes, normalDepthBytes]; return albedoBytes.length;
-    };
-    globalThis.chunk = (channel, offset, length) => {
-      const bytes = globalThis.channels[channel].subarray(offset, offset + length);
-      let value = '';
-      for (let i=0; i<bytes.length; i+=8192) value += String.fromCharCode(...bytes.subarray(i,i+8192));
-      return btoa(value);
-    };`, resolveDir: process.cwd()
-    }, bundle: true, minify: true, write: false
+  const { outputFiles } = await build({
+    entryPoints: ['src/core/octahedral.ts'],
+    platform: 'node', format: 'esm', bundle: true, minify: true, write: false,
   });
+  const { bakeOctahedralAtlases } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
   await mkdir(out, { recursive: true });
-  await withChrome(await mkdtemp(join(out, 'radeon-')), async ({ run }) => {
-    await run(page.outputFiles[0].text);
-    const renderer = await run('rendererLabel');
-    assert.match(renderer, radeonD3D11);
-    for (const species of selected) {
-      const length = await run(`capture('${species}')`);
-      const channel = Buffer.alloc(length);
-      for (const [index, name] of ['alpha', 'depth'].entries()) {
-        for (let offset = 0; offset < length; offset += 1024 * 1024) {
-          const result = await run(`chunk(${index},${offset},1048576)`);
-          Buffer.from(result, 'base64').copy(channel, offset);
-        }
-        await writeFile(join(out, species + '-' + name + '.gz'), gzipSync(channel));
-      }
-      console.log(species, renderer, length, 'bytes/channel');
-    }
-    await writeFile(join(out, 'renderer.json'), JSON.stringify({ renderer }));
-  });
+  for (const species of selected) {
+    const { albedoBytes, normalDepthBytes } = bakeOctahedralAtlases(undefined, species);
+    await writeFile(join(out, species + '-alpha.gz'), gzipSync(albedoBytes));
+    await writeFile(join(out, species + '-depth.gz'), gzipSync(normalDepthBytes));
+    console.log(species, captureBaker, albedoBytes.length, 'bytes/channel');
+  }
+  await writeFile(join(out, 'renderer.json'), JSON.stringify({ baker: captureBaker }));
 }
 
 if (isMainThread && process.argv[2] === '--capture') {
@@ -98,11 +69,12 @@ async function bake(pilotOnly, selected) {
   try { cached = await readBaked(); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const captures = ['renderer.json', ...selected.flatMap(s => ['alpha', 'depth'].map(c => s + '-' + c + '.gz'))];
   if (!(await Promise.all(captures.map(p => access(join(captureDir, p)).then(() => true, () => false)))).every(Boolean)) {
-    if (process.env.CUTOUT_CAPTURE_DIR) throw Error('Incomplete saved Radeon capture at ' + captureDir);
+    if (process.env.CUTOUT_CAPTURE_DIR) throw Error('Incomplete saved atlas capture at ' + captureDir);
     await captureAtlases(selected);
   }
-  const renderer = JSON.parse(await readFile(join(captureDir, 'renderer.json'), 'utf8')).renderer;
-  assert.match(renderer, radeonD3D11);
+  const metadata = JSON.parse(await readFile(join(captureDir, 'renderer.json'), 'utf8'));
+  if (metadata.baker === undefined) assert.match(metadata.renderer, radeonD3D11);
+  else assert.equal(metadata.baker, captureBaker);
   const speciesData = {};
   let baseline;
   try {

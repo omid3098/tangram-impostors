@@ -396,6 +396,9 @@ const FA_STRINGS: Strings = {
             if (fallbackReason === 'mode') {
               return `جدول فشردهٔ تانگرام برای حالت «ترکیب + عمق» تأیید شده؛ با خاموش شدن هرکدوم، خودکار به کارت کامل ${isoToken('۲', 'fa')} مثلثی برمی‌گرده تا هیچ برگی بریده نشه.`;
             }
+            if (fallbackReason === 'invalid') {
+              return `ورق زندهٔ این کارت گرافیک با برش تأییدشده فرق داره؛ تانگرام خودکار یه کارت کامل ${isoToken('۲', 'fa')} مثلثی رو نشون می‌ده تا هیچ برگی بریده نشه.`;
+            }
             return `توی این فاصلهٔ نزدیک یا کادر کوچیک، تانگرام خودکار به کارت کامل ${isoToken('۲', 'fa')} مثلثی برمی‌گرده تا هیچ برگی بریده نشه.`;
           }
           const tris = Math.max(3, Math.min(6, Math.round(activeTris ?? 6)));
@@ -453,10 +456,13 @@ const FA_STRINGS: Strings = {
     floorNote: (floorPct, fallbackReason = 'none') => {
       const base = `خط سبز: خود درخت (${formatPct(floorPct, 'fa')})`;
       if (fallbackReason === 'mode') {
-        return `${base} · کارت ${isoToken('۲', 'fa')} مثلثی تا وقتی ترکیب/عمق خاموشه`;
+        return `${base} · کارت ${isoToken('۲', 'fa')} مثلثی وقتی ترکیب/عمق خاموشه`;
       }
-      if (fallbackReason === 'guard' || fallbackReason === 'invalid') {
-        return `${base} · کارت ${isoToken('۲', 'fa')} مثلثی در نمای نزدیک`;
+      if (fallbackReason === 'guard') {
+        return `${base} · کارت ${isoToken('۲', 'fa')} مثلثی توی نمای نزدیک`;
+      }
+      if (fallbackReason === 'invalid') {
+        return `${base} · کارت ${isoToken('۲', 'fa')} مثلثی (تأییدنشده روی گرافیک)`;
       }
       return base;
     },
@@ -577,10 +583,15 @@ const FA_STRINGS: Strings = {
       const certScope = quality.certifiedModes === 'all' ? '' : ' · ترکیب + عمق';
       return `جدول تأییدشدهٔ ${triRange} مثلثی (${rows} ردیف · ${edgeSmooth}${certScope}): کمترین زاویه ${minAngle} (با لبهٔ نرم سخت‌افزاری دست‌کم ${guardAngle}) · بیشترین کشیدگی ${maxAspect} · ${slivers} مثلث نازک`;
     },
-    qualityFallback: (reason) =>
-      reason === 'mode'
-        ? `کارت پشتیبان ${isoToken('۲', 'fa')} مثلثی فعاله چون ترکیب یا عمق خاموشه؛ جدول فشردهٔ ${isoToken('۳–۶', 'fa')} مثلثی فقط برای «ترکیب + عمق» تأیید شده.`
-        : `کارت پشتیبان ${isoToken('۲', 'fa')} مثلثی فعاله (فاصلهٔ نزدیک، کادر کوچیک یا جدول تأییدنشده)؛ حاشیه‌های تأییدشدهٔ جدول برش الان اعمال نمی‌شن.`,
+    qualityFallback: (reason) => {
+      if (reason === 'mode') {
+        return `کارت پشتیبان ${isoToken('۲', 'fa')} مثلثی فعاله چون ترکیب یا عمق خاموشه؛ جدول فشردهٔ ${isoToken('۳–۶', 'fa')} مثلثی فقط برای «ترکیب + عمق» تأیید شده.`;
+      }
+      if (reason === 'invalid') {
+        return `چون ورق زندهٔ این کارت گرافیک تأیید نشده، کارت امن ${isoToken('۲', 'fa')} مثلثی فعاله و حاشیه‌های جدول برش اعمال نمی‌شن.`;
+      }
+      return `توی این نمای نزدیک یا کادر کوچیک، کارت امن ${isoToken('۲', 'fa')} مثلثی فعاله؛ با دور شدن دوربین، برش ${isoToken('۳–۶', 'fa')} مثلثی برمی‌گرده.`;
+    },
     limitsHeading: 'نکته‌های مهم قبل از استفاده',
     get limits(): [string, string, string] {
       return [
@@ -692,6 +703,9 @@ const EN_STRINGS: Strings = {
             if (fallbackReason === 'mode') {
               return 'Tangram’s tight table is certified for Blend + Parallax; with either off, it falls back safely to a 2-triangle card so nothing clips.';
             }
+            if (fallbackReason === 'invalid') {
+              return 'This GPU’s live 64-angle sheet differs from the certified bake, so Tangram uses a safe 2-triangle full card so nothing clips.';
+            }
             return 'At this close range or small viewport, Tangram falls back safely to a 2-triangle full card so nothing clips.';
           }
           const tris = Math.max(3, Math.min(6, Math.round(activeTris ?? 6)));
@@ -753,8 +767,11 @@ const EN_STRINGS: Strings = {
       if (fallbackReason === 'mode') {
         return `${base} · 2-tri card while Blend/Parallax off`;
       }
-      if (fallbackReason === 'guard' || fallbackReason === 'invalid') {
+      if (fallbackReason === 'guard') {
         return `${base} · 2-tri safe card at close range`;
+      }
+      if (fallbackReason === 'invalid') {
+        return `${base} · 2-tri card (unverified on this GPU)`;
       }
       return base;
     },
@@ -877,10 +894,15 @@ const EN_STRINGS: Strings = {
       const certScope = quality.certifiedModes === 'all' ? '' : ' · Blend + Parallax';
       return `Verified ${formatInt(minTris, 'en')}–6 tri table (${rows} rows · ${edgeSmooth}${certScope}): min angle ${minAngle} baked (${guardAngle} with hardware edge smoothing) · max aspect ${maxAspect} · ${formatInt(quality.sliverCount, 'en')} ${sliverWord}`;
     },
-    qualityFallback: (reason) =>
-      reason === 'mode'
-        ? '2-triangle safe card active while Blend or Parallax is off — the tight 3–6 tri table is certified for Blend + Parallax.'
-        : '2-triangle safe card active (close range, small viewport, or unverified table) — verified lookup-table margins are not in use.',
+    qualityFallback: (reason) => {
+      if (reason === 'mode') {
+        return '2-triangle safe card active while Blend or Parallax is off — the tight 3–6 tri table is certified for Blend + Parallax.';
+      }
+      if (reason === 'invalid') {
+        return '2-triangle safe card active because this GPU’s live sheet is unverified — baked cutout margins are not in use.';
+      }
+      return '2-triangle safe card active at close range or small viewport — tight table margins resume as you zoom out.';
+    },
     limitsHeading: 'Honest Limits',
     get limits(): [string, string, string] {
       return [

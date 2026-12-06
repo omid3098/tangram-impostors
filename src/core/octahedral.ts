@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { hemiOctaBasis, octUVToDir, rasterizeAtlas } from './atlas-raster';
 import { createProceduralTree } from './trees';
 import {
   ATLAS_CELLS, ATLAS_GRID, ATLAS_SIZE, CUTOUT_CELLS, CUTOUT_FALLBACK, CUTOUT_FAR, CUTOUT_HORIZON_TIER_ROWS,
@@ -19,23 +20,7 @@ export function dirToOctUV(dir: THREE.Vector3, out = new THREE.Vector2()): THREE
   return out.set(0.5 * ((dir.x + dir.z) / sum + 1), 0.5 * ((dir.z - dir.x) / sum + 1));
 }
 
-export function octUVToDir(u: number, v: number, out = new THREE.Vector3()): THREE.Vector3 {
-  const x = u - v,
-    z = u + v - 1;
-  return out.set(x, Math.max(0, 1 - Math.abs(x) - Math.abs(z)), z).normalize();
-}
-
-export function hemiOctaBasis(dir: THREE.Vector3) {
-  const forward = new THREE.Vector3(dir.x, Math.max(0, dir.y), dir.z).normalize();
-  if (!forward.lengthSq()) forward.set(0, 0, 1);
-  const { x, y, z } = forward;
-  const inv = 1 / (1 + y);
-  const b = -x * z * inv;
-  const right = new THREE.Vector3(1 - x * x * inv, -x, b);
-  const up = new THREE.Vector3(-b, z, z * z * inv - 1);
-  return { forward, right, up };
-}
-export { hemiOctaBasis as computeViewBasis };
+export { bleedAtlasEdges, hemiOctaBasis, hemiOctaBasis as computeViewBasis, octUVToDir } from './atlas-raster';
 
 export function uprightCardBasis(n: THREE.Vector3) {
   const right = new THREE.Vector3(n.z, 0, -n.x);
@@ -291,150 +276,14 @@ function atlasTexture(bytes: Uint8Array<ArrayBuffer>) {
   return texture;
 }
 
-export function bleedAtlasEdges(albedo: Uint8Array, normalDepth: Uint8Array) {
-  const colors = new Uint32Array(albedo.buffer, albedo.byteOffset, albedo.length / 4);
-  const normals = new Uint32Array(normalDepth.buffer, normalDepth.byteOffset, normalDepth.length / 4);
-  const queue = new Int32Array(TILE_SIZE ** 2);
-  const offsets = [-ATLAS_SIZE - 1, -ATLAS_SIZE, -ATLAS_SIZE + 1, -1, 1, ATLAS_SIZE - 1, ATLAS_SIZE, ATLAS_SIZE + 1];
-  for (let ty = 0; ty < ATLAS_SIZE; ty += TILE_SIZE)
-    for (let tx = 0; tx < ATLAS_SIZE; tx += TILE_SIZE) {
-      let end = 0;
-      for (let y = ty + TILE_GUTTER; y < ty + TILE_SIZE - TILE_GUTTER; y++) {
-        const row = y * ATLAS_SIZE + tx;
-        for (let x = TILE_GUTTER; x < TILE_SIZE - TILE_GUTTER; x++) {
-          const pixel = row + x, a = pixel * 4 + 3;
-          if (albedo[a] && !(albedo[a - 4] && albedo[a + 4] && albedo[a - 4 * ATLAS_SIZE] && albedo[a + 4 * ATLAS_SIZE]))
-            queue[end++] = pixel;
-        }
-      }
-      const opaque = end;
-      let start = 0;
-      // Interior texels cannot grow the silhouette. The scissor leaves room for all four rings.
-      for (let ring = 0; ring < TILE_GUTTER; ring++) {
-        const nextRing = end;
-        while (start < nextRing) {
-          const src = queue[start++];
-          for (const offset of offsets) {
-            const dst = src + offset, alpha = dst * 4 + 3;
-            if (albedo[alpha]) continue;
-            colors[dst] = colors[src];
-            normals[dst] = normals[src];
-            albedo[alpha] = 1;
-            queue[end++] = dst;
-          }
-        }
-      }
-      for (let i = opaque; i < end; i++) albedo[queue[i] * 4 + 3] = 0;
-    }
-}
-
-export function bakeOctahedralAtlases(renderer: THREE.WebGLRenderer, species: SpeciesId) {
+export function bakeOctahedralAtlases(_renderer: THREE.WebGLRenderer, species: SpeciesId) {
   const start = performance.now();
   const { group, triangleCount, radius, groundY } = createProceduralTree(species);
-  const scene = new THREE.Scene();
-  scene.add(group);
+  const mesh = group.children[0] as THREE.Mesh;
   const cardHalfExtent = radius * (TILE_SIZE / (TILE_SIZE - 2 * TILE_GUTTER)) * 1.03;
-  const camera = new THREE.OrthographicCamera(-cardHalfExtent, cardHalfExtent, cardHalfExtent, -cardHalfExtent, 0.1, 6);
-  const target = new THREE.WebGLRenderTarget(ATLAS_SIZE, ATLAS_SIZE, {
-    count: 2,
-    type: THREE.UnsignedByteType,
-    format: THREE.RGBAFormat,
-    depthBuffer: true,
-    stencilBuffer: false,
-    generateMipmaps: false,
-  });
-  const material = new THREE.ShaderMaterial({
-    side: THREE.DoubleSide,
-    vertexColors: true,
-    blending: THREE.NoBlending,
-    glslVersion: THREE.GLSL3,
-    uniforms: { forward: { value: new THREE.Vector3() }, halfExtent: { value: cardHalfExtent } },
-    vertexShader: `
-      varying vec3 vColorBake, vNormalBake, vWorld;
-      void main() {
-        vWorld = (modelMatrix * vec4(position,1.)).xyz;
-        vNormalBake = mat3(modelMatrix) * normal;
-        vColorBake = color;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.);
-      }`,
-    fragmentShader: `
-      uniform vec3 forward;
-      uniform float halfExtent;
-      varying vec3 vColorBake, vNormalBake, vWorld;
-      layout(location = 0) out vec4 albedo;
-      layout(location = 1) out vec4 normalDepth;
-      void main() {
-        vec3 n = normalize(vNormalBake) * (gl_FrontFacing ? 1. : -1.);
-        albedo = vec4(vColorBake, 1.);
-        normalDepth = vec4(n * .5 + .5, .5 + .5 * dot(vWorld, forward) / halfExtent);
-      }`,
-  });
-  scene.overrideMaterial = material;
-  const previous = renderer.getRenderTarget(),
-    face = renderer.getActiveCubeFace(),
-    mip = renderer.getActiveMipmapLevel();
-  const gl = renderer.getContext() as WebGL2RenderingContext;
-  const previousViewport = renderer.getCurrentViewport(new THREE.Vector4());
-  const previousScissor = previous
-    ? new THREE.Vector4().fromArray(gl.getParameter(gl.SCISSOR_BOX))
-    : undefined;
-  const previousScissorTest = previous ? gl.isEnabled(gl.SCISSOR_TEST) : false;
-  const autoClear = renderer.autoClear,
-    xr = renderer.xr.enabled;
   const albedoBytes = new Uint8Array(ATLAS_SIZE * ATLAS_SIZE * 4),
     normalDepthBytes = new Uint8Array(albedoBytes.length);
-  try {
-    renderer.xr.enabled = false;
-    renderer.autoClear = false;
-    renderer.setRenderTarget(target);
-    renderer.state.buffers.color.setMask(true);
-    renderer.state.buffers.depth.setMask(true);
-    gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
-    gl.clearBufferfv(gl.COLOR, 1, [0.5, 0.5, 1, 0.5]);
-    renderer.clear(false, true, false);
-    for (let gy = 0; gy < ATLAS_GRID; gy++)
-      for (let gx = 0; gx < ATLAS_GRID; gx++) {
-        const { forward, up } = hemiOctaBasis(octUVToDir(gx / ATLAS_CELLS, gy / ATLAS_CELLS));
-        camera.position.copy(forward).multiplyScalar(3);
-        camera.up.copy(up);
-        camera.lookAt(0, 0, 0);
-        material.uniforms.forward.value.copy(forward);
-        // Target viewport is in physical texels even when the display has a high pixel ratio.
-        target.viewport.set(gx * TILE_SIZE, gy * TILE_SIZE, TILE_SIZE, TILE_SIZE);
-        target.scissorTest = true;
-        target.scissor.set(
-          gx * TILE_SIZE + TILE_GUTTER,
-          gy * TILE_SIZE + TILE_GUTTER,
-          TILE_SIZE - 2 * TILE_GUTTER,
-          TILE_SIZE - 2 * TILE_GUTTER
-        );
-        renderer.setRenderTarget(target);
-        renderer.render(scene, camera);
-      }
-    renderer.readRenderTargetPixels(target, 0, 0, ATLAS_SIZE, ATLAS_SIZE, albedoBytes);
-    gl.readBuffer(gl.COLOR_ATTACHMENT1);
-    renderer.readRenderTargetPixels(target, 0, 0, ATLAS_SIZE, ATLAS_SIZE, normalDepthBytes);
-  } finally {
-    if (previous && previousScissor) {
-      // An active viewport/scissor can override its target's defaults. Restore both states independently.
-      const viewport = previous.viewport.clone(),
-        scissor = previous.scissor.clone(),
-        test = previous.scissorTest;
-      previous.viewport.copy(previousViewport);
-      previous.scissor.copy(previousScissor);
-      previous.scissorTest = previousScissorTest;
-      renderer.setRenderTarget(previous, face, mip);
-      previous.viewport.copy(viewport);
-      previous.scissor.copy(scissor);
-      previous.scissorTest = test;
-    } else renderer.setRenderTarget(null);
-    renderer.autoClear = autoClear;
-    renderer.xr.enabled = xr;
-    target.dispose();
-    material.dispose();
-    scene.remove(group);
-  }
-  bleedAtlasEdges(albedoBytes, normalDepthBytes);
+  rasterizeAtlas(mesh.geometry, cardHalfExtent, albedoBytes, normalDepthBytes);
   return {
     group,
     sourceTriangleCount: triangleCount,

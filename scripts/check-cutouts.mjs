@@ -12,6 +12,7 @@ import { build } from 'esbuild';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 export const species = ['broadleaf', 'conifer', 'windswept'];
 export const radeonD3D11 = /Radeon.*Direct3D11/i;
+export const swiftShader = /ANGLE.*SwiftShader/i;
 export const calibrationRef = 'aa9ec68925c59488536163b90e0bc95b60a8a775';
 const work = join(root, '.agent-work', 'tangram-v3');
 const dist = join(root, 'dist', 'index.html');
@@ -22,7 +23,7 @@ export async function makeTemp(prefix) {
 }
 
 // Node 22+ on Windows. The separate profile keeps DevTools and settings off the user's Chrome.
-export async function withChrome(temp, runTask) {
+export async function withChrome(temp, runTask, driver = 'radeon') {
   const gameCheck = process.env.USERPROFILE && join(process.env.USERPROFILE, '.agents', 'tools', 'gaming.py');
   if (gameCheck && await access(gameCheck).then(() => true, () => false)) {
     try {
@@ -33,8 +34,11 @@ export async function withChrome(temp, runTask) {
       process.exit(3);
     }
   }
+  const graphics = driver === 'swiftshader'
+    ? ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']
+    : ['--use-angle=d3d11'];
   const chrome = spawn(process.env.CHROME_PATH ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe', [
-    '--headless=new', '--enable-gpu', '--use-angle=d3d11', '--remote-debugging-port=0',
+    '--headless=new', '--enable-gpu', ...graphics, '--remote-debugging-port=0',
     '--disable-background-networking', '--disable-extensions', '--no-first-run',
     '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
     `--user-data-dir=${join(temp, 'profile')}`, 'about:blank',
@@ -125,8 +129,8 @@ export async function withChrome(temp, runTask) {
         ready();
       })`);
     };
-    const viewport = (width = 1440, height = 900, mobile = false) =>
-      call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
+    const viewport = (width = 1440, height = 900, mobile = false, deviceScaleFactor = 1) =>
+      call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor, mobile });
     await viewport();
     const result = await runTask({ call, run, navigate, viewport, errors });
     assert.deepEqual(errors, [], 'Chromium console or page errors');
@@ -150,13 +154,15 @@ export function waitForApp(run) {
   })`);
 }
 
-function verifyGpu(report) {
-  assert.match(report.rendererLabel, radeonD3D11);
+function verifyGpu(report, renderer = radeonD3D11) {
+  assert.match(report.rendererLabel, renderer);
   assert.equal(report.samples, 4);
 }
 
 function verifyForest(report) {
   verifyGpu(report);
+  assert.equal(report.radiusPx, 0.405);
+  assert.equal(report.certified.length, 700);
   assert.deepEqual([...new Set(report.certified.map(item => item.species))].sort(), species);
   for (const [id, row] of [['frozen-near', 4186], ['frozen-row-2394', 2394]]) {
     const frozen = report.certified.filter(item => item.id === id);
@@ -298,6 +304,7 @@ async function fallbackSmoke() {
   const engine = window.__tangramDebug;
   const canvas = document.querySelector('#viewport-host canvas');
   const gl = canvas.getContext('webgl2');
+  const rendererLabel = gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL);
   const pixels = () => new Promise(resolve => requestAnimationFrame(() => {
     const bytes = new Uint8Array(canvas.width * canvas.height * 4);
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
@@ -309,13 +316,17 @@ async function fallbackSmoke() {
   const pipeline = document.querySelector('.sheet-backdrop:not([hidden]) .sheet-dialog.is-pipeline');
   const verifiedBadge = pipeline?.querySelector('.quality-margin-bar.is-accent');
   const verifiedBadgeVisible = Boolean(verifiedBadge?.checkVisibility());
+  const floorNote = document.querySelector('.floor-note').textContent;
+  const pipelineNote = pipeline?.querySelector('.quality-margin-bar').textContent;
+  const diagnosticNote = document.querySelector('.diag-sheet-item:nth-child(2) .sheet-prose')?.textContent;
   const fallback = await pixels();
   await engine.setState({ singleMethod: 'card' });
   const card = await pixels();
   const samePixels = fallback.every((value, i) => value === card[i]);
   const rendered = card.some((value, i) => i % 4 !== 3 && value !== card[i % 4]);
   return { triangles, area, samePixels, rendered, tangramFallbackActive, tangramFallbackReason,
-    pipelineOpen: Boolean(pipeline), verifiedBadgeVisible, tamper: window.__atlasTamper ?? null };
+    pipelineOpen: Boolean(pipeline), verifiedBadgeVisible, rendererLabel, floorNote, pipelineNote, diagnosticNote,
+    tamper: window.__atlasTamper ?? null };
 }
 
 async function benchmarkRace() {
@@ -511,28 +522,63 @@ function tamperPlan({ bakedCutouts, decodeFineAtlasCertificate, FINE_ALPHA_CAPS 
 }
 
 function tamperAtlas(plan) {
-  const prototype = WebGL2RenderingContext.prototype;
-  const readPixels = prototype.readPixels;
+  const NativeUint8Array = globalThis.Uint8Array;
   let albedo;
-  prototype.readPixels = function (...args) {
-    readPixels.apply(this, args);
-    if (args[2] !== 2048 || args[3] !== 2048 || !(args[6] instanceof Uint8Array)) return;
-    if (this.getParameter(this.READ_BUFFER) === this.COLOR_ATTACHMENT0) {
-      albedo = args[6];
-      return;
-    }
-    if (!albedo || this.getParameter(this.READ_BUFFER) !== this.COLOR_ATTACHMENT1) return;
-    prototype.readPixels = readPixels;
-    const buffer = plan.channelIndex === 0 ? albedo : args[6];
-    // Edge bleed runs synchronously. Apply the one-byte tamper after it and before the
-    // app finishes decompressing and validating the already-read live atlas.
-    queueMicrotask(() => {
-      const previous = buffer[plan.pixel];
-      if (previous === plan.changed) throw Error('Atlas tamper would not change the live byte');
-      buffer[plan.pixel] = plan.changed;
-      window.__atlasTamper = { ...plan, previous };
-    });
+  globalThis.Uint8Array = new Proxy(NativeUint8Array, {
+    construct(target, args, newTarget) {
+      const bytes = Reflect.construct(target, args, newTarget);
+      if (args.length !== 1 || args[0] !== 2048 * 2048 * 4) return bytes;
+      if (!albedo) {
+        albedo = bytes;
+        return bytes;
+      }
+      globalThis.Uint8Array = NativeUint8Array;
+      const buffer = plan.channelIndex === 0 ? albedo : bytes;
+      // Rasterization and edge bleed finish before async certificate validation resumes.
+      queueMicrotask(() => {
+        const previous = buffer[plan.pixel];
+        if (previous === plan.changed) throw Error('Atlas tamper would not change the live byte');
+        buffer[plan.pixel] = plan.changed;
+        globalThis.__atlasTamper = { ...plan, previous };
+      });
+      return bytes;
+    },
+  });
+}
+
+function observeTangramValidity() {
+  const getUniformLocation = WebGL2RenderingContext.prototype.getUniformLocation;
+  const uniforms = [];
+  WebGL2RenderingContext.prototype.getUniformLocation = function (program, name) {
+    const location = getUniformLocation.call(this, program, name);
+    if (location && name === 'uTangramValid') uniforms.push({ gl: this, program, location });
+    return location;
   };
+  window.__readTangramValidity = () => uniforms.some(({ gl, program, location }) => gl.getUniform(program, location) === true);
+}
+
+async function swiftShaderView(names) {
+  const engine = window.__tangramDebug;
+  const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  const results = [];
+  for (const species of names) {
+    await engine.setState({ sceneMode: 'single', species, singleMethod: 'tangram',
+      blend: true, parallax: true, wireframe: true, spin: false });
+    await frame();
+    const tangram = engine.snapshot;
+    const tangramAssetValid = window.__readTangramValidity();
+    const floorNote = document.querySelector('.floor-note').textContent;
+    await engine.setState({ singleMethod: 'star' });
+    await frame();
+    const star = engine.snapshot;
+    results.push({ species, tangramAssetValid, bakeMs: tangram.bakeMs,
+      tangram: { active: tangram.activeTriangles, area: tangram.currentShadedPct.tangram6,
+        fallback: tangram.cutoutFallback, reason: tangram.tangramFallbackReason, floorNote },
+      star: { active: star.activeTriangles, area: star.currentShadedPct.star16,
+        fallback: star.cutoutFallback, floorNote: document.querySelector('.floor-note').textContent } });
+  }
+  return { rendererLabel: engine.snapshot.forestStats.rendererLabel, protocol: location.protocol,
+    width: innerWidth, height: innerHeight, dpr: devicePixelRatio, results };
 }
 
 async function fineAlphaFixture(api, html, dir) {
@@ -584,10 +630,12 @@ export async function captureWireframePairs(baseline, outDir) {
 async function main() {
   const [mode = 'forest', arg, ...flags] = process.argv.slice(2);
   const controls = ['coarse-alpha', 'coarse-depth', 'fine-alpha', 'fine-depth'];
-  const usage = 'Usage: node scripts/check-cutouts.mjs [holdout|witnesses|forest|horizon|locked|locked-calibration|standalone|missing-api|rejected-certificate|race|triangles|capture]';
-  assert(['holdout', 'witnesses', 'forest', 'horizon', 'locked', 'locked-calibration', 'standalone', 'missing-api', 'rejected-certificate', 'race', 'triangles', 'capture'].includes(mode), usage);
+  const modes = ['holdout', 'witnesses', 'forest', 'horizon', 'locked', 'locked-calibration', 'standalone',
+    'missing-api', 'rejected-certificate', 'race', 'triangles', 'capture', 'swiftshader'];
+  assert(modes.includes(mode), 'Usage: node scripts/check-cutouts.mjs [' + modes.join('|') + ']');
   const options = [arg, ...flags].filter(Boolean);
   const injectClip = options.includes('--inject-clip');
+  const driver = mode === 'swiftshader' || options.includes('--swiftshader') ? 'swiftshader' : 'radeon';
   const temp = await makeTemp(mode);
   if (mode === 'holdout' || mode === 'witnesses') {
     const { denseTangramHoldout, auditTriangleWitnesses, bakedCutouts } = await cpuApi(temp);
@@ -608,14 +656,66 @@ async function main() {
     return;
   }
   const file = arg && !arg.startsWith('--') ? resolve(arg) : dist;
+  if (mode === 'swiftshader') {
+    const { candidate } = await auditPages(temp);
+    const report = await withChrome(temp, async ({ call, run, navigate, viewport }) => {
+      const live = [];
+      if (!injectClip) {
+        await call('Page.addScriptToEvaluateOnNewDocument', { source: `(${observeTangramValidity})()` });
+        for (const [width, height, dpr] of [[390, 844, 3], [1440, 900, 1]]) {
+          await viewport(width, height, dpr === 3, dpr);
+          await navigate(file, { lang: 'en', theme: 'dark', viewport: width });
+          await waitForApp(run);
+          const result = await run(`(${swiftShaderView})(${JSON.stringify(species)})`, 120_000);
+          assert.match(result.rendererLabel, swiftShader);
+          assert.deepEqual([result.width, result.height, result.dpr, result.protocol], [width, height, dpr, 'file:']);
+          assert.deepEqual(result.results.map(row => row.species), species);
+          for (const row of result.results) {
+            assert.equal(row.tangramAssetValid, true, JSON.stringify(row));
+            assert(Number.isFinite(row.bakeMs) && row.bakeMs > 0, JSON.stringify(row));
+            assert([3, 4, 5, 6].includes(row.tangram.active) && row.star.active === 16, JSON.stringify(row));
+            assert.equal(row.tangram.reason, 'none', JSON.stringify(row));
+            for (const method of [row.tangram, row.star]) {
+              assert(!method.fallback && method.area > 0 && method.area < 100, JSON.stringify(row));
+              assert.match(method.floorNote, /^Green line: tree \([\d.]+%\)$/);
+            }
+          }
+          live.push(result);
+        }
+      }
+      await navigate(candidate);
+      return { live, coverage: await run(`window.swiftShaderCheck(${injectClip})`, 120_000) };
+    }, driver);
+    console.log(JSON.stringify(report, null, 2));
+    verifyGpu(report.coverage, swiftShader);
+    if (injectClip) {
+      assert.equal(report.coverage.results.length, 1);
+      assert(report.coverage.results[0].missingSamples > 0, 'Clipped negative control must lose exact samples');
+      process.exitCode = 1;
+    } else {
+      assert.deepEqual([...new Set(report.coverage.results.map(row => row.species))], species);
+      for (const name of species) {
+        const rows = report.coverage.results.filter(row => row.species === name);
+        assert.deepEqual(rows.map(row => row.method), ['tangram', 'star', 'tangram', 'star', 'tangram', 'star']);
+        for (const row of rows) {
+          assert(row.tangramAssetValid === true && row.samples > 0 && row.missingSamples === 0, JSON.stringify(row));
+          if (row.method === 'tangram') assert([3, 4, 5, 6].includes(row.activeTriangles), JSON.stringify(row));
+        }
+      }
+      assert(report.coverage.clippedSamples > 0, 'MSAA sample-identity controls did not discriminate clipping');
+    }
+    return;
+  }
   if (mode === 'standalone') {
     const html = await readFile(file);
-    const sizes = { rawBytes: html.length, gzip9Bytes: gzipSync(html, { level: 9 }).length };
+    const sizes = { rawBytes: html.length, gzip9Bytes: gzipSync(html, { level: 9 }).length,
+      sha256: createHash('sha256').update(html).digest('hex') };
     assert(sizes.rawBytes <= 2_100_000 && sizes.gzip9Bytes <= 1_230_000, JSON.stringify(sizes));
     await withChrome(temp, async ({ navigate, run }) => {
       await navigate(file);
       await waitForApp(run);
       assert.equal(await run('location.protocol'), 'file:');
+      assert.match(await run('window.__tangramDebug.snapshot.forestStats.rendererLabel'), radeonD3D11);
       await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
     });
     console.log(JSON.stringify({ file, ...sizes, errors: [] }));
@@ -654,14 +754,17 @@ async function main() {
     }
     const report = await withChrome(temp, async ({ run, navigate }) => {
       await navigate(auditFile);
-      return run(mode === 'forest' ? `window.gpuCheck(${injectClip})` : 'window.horizonCheck()', 900_000);
+      return run(mode === 'forest' ? `window.gpuCheck(${injectClip}, ${options.includes('--default-framebuffer')})` : 'window.horizonCheck()', 900_000);
     });
     console.log(JSON.stringify(report, null, 2));
     if (injectClip) {
       verifyGpu(report);
       assert(report.certified.length === 1 && report.certified[0].missingSamples > 0, 'Clipped negative control must lose exact samples');
       process.exitCode = 1;
-    } else if (mode === 'forest') verifyForest(report);
+    } else if (mode === 'forest') {
+      assert.equal(report.defaultFramebuffer, options.includes('--default-framebuffer'));
+      verifyForest(report);
+    }
     else verifyHorizon(report);
     return;
   }
@@ -692,10 +795,15 @@ async function main() {
         await navigate(fixture?.file ?? file, { lang: 'en' }, 'pipeline');
         await waitForApp(run);
         return run(`(${fallbackSmoke})()`);
-      });
-      const { tamper, ...smoke } = result;
+      }, driver);
+      const { tamper, rendererLabel, floorNote, pipelineNote, diagnosticNote, ...smoke } = result;
       assert.deepEqual(smoke, { triangles: 2, area: 100, samePixels: true, rendered: true, tangramFallbackActive: true,
         tangramFallbackReason: 'invalid', pipelineOpen: true, verifiedBadgeVisible: false });
+      assert.match(rendererLabel, driver === 'swiftshader' ? swiftShader : radeonD3D11);
+      for (const note of [floorNote, pipelineNote, diagnosticNote]) {
+        assert.match(note, /unverified|differs from the certified bake/i);
+        assert.doesNotMatch(note, /close range|small viewport/i);
+      }
       if (plan) {
         assert.deepEqual({ ...tamper, previous: undefined }, { ...plan, previous: undefined });
         assert(Number.isInteger(tamper.previous) && tamper.previous !== tamper.changed);
@@ -735,4 +843,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   await main();
 }
 
-export { parseActiveTriangles, tamperPlan, cpuApi, fineAlphaFixture };
+export { parseActiveTriangles, tamperAtlas, tamperPlan, cpuApi, fineAlphaFixture };

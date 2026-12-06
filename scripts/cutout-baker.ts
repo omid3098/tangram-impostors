@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { bleedAtlasEdges, cutoutRowView, hemiOctaBasis, horizonRowSegment, isHemiBasisRow, octUVToDir, uprightCardBasis } from '../src/core/octahedral';
+import { rasterizeAtlas } from '../src/core/atlas-raster';
+import { cutoutRowView, hemiOctaBasis, horizonRowSegment, isHemiBasisRow, octUVToDir, uprightCardBasis } from '../src/core/octahedral';
 import { BAND_SCALE, CERT_SIZE, CERT_TILE_SIZE, decodeShapes, decodeTangramPolygons, decodeTangramTriangles, FAR_OFFSET, FAR_SCALE, polygonArea, STAR_AXES, STAR_OFFSET, stripHeight, STRIPS_OFFSET } from '../src/core/cutout-layout';
 import {
   A2C_ALPHA_MIN, ALPHA_CUTOFF, ATLAS_CELLS, ATLAS_CERT_BLOCK, ATLAS_GRID, ATLAS_SIZE, CUTOUT_CELLS, CUTOUT_FAR, CUTOUT_NEAR, CUTOUT_LUT_WIDTH,
@@ -41,75 +42,11 @@ const cross = (a: Point, b: Point, p: Point) => (b[0] - a[0]) * (p[1] - a[1]) - 
 function cpuBakeAtlases(species: SpeciesId) {
   const { group, radius } = createProceduralTree(species);
   const mesh = group.children[0] as THREE.Mesh;
-  const pos = mesh.geometry.getAttribute('position').array;
   const cardHalfExtent = radius * (TILE_SIZE / (TILE_SIZE - 2 * TILE_GUTTER)) * 1.03;
   // Row workers only read the finished atlas. Share its buffers across the bake.
   const albedoBytes = new Uint8Array(new SharedArrayBuffer(ATLAS_SIZE * ATLAS_SIZE * 4));
   const normalDepthBytes = new Uint8Array(new SharedArrayBuffer(ATLAS_SIZE * ATLAS_SIZE * 4));
-  for (let i = 0; i < normalDepthBytes.length; i += 4) {
-    normalDepthBytes[i] = 128; normalDepthBytes[i + 1] = 128; normalDepthBytes[i + 2] = 255; normalDepthBytes[i + 3] = 128;
-  }
-  const zbuf = new Float32Array(TILE_SIZE * TILE_SIZE);
-  const numTris = pos.length / 9;
-
-  for (let gy = 0; gy < ATLAS_GRID; gy++) {
-    for (let gx = 0; gx < ATLAS_GRID; gx++) {
-      zbuf.fill(-Infinity);
-      const { forward, right, up } = hemiOctaBasis(octUVToDir(gx / ATLAS_CELLS, gy / ATLAS_CELLS));
-      const fx = forward.x, fy = forward.y, fz = forward.z;
-      const rx = right.x, ry = right.y, rz = right.z;
-      const ux = up.x, uy = up.y, uz = up.z;
-      const invHalf = 1 / cardHalfExtent;
-      const halfT = TILE_SIZE * 0.5;
-      const tx0 = gx * TILE_SIZE, ty0 = gy * TILE_SIZE;
-      const minC = TILE_GUTTER, maxC = TILE_SIZE - TILE_GUTTER - 1;
-
-      for (let t = 0; t < numTris; t++) {
-        const b = t * 9;
-        const ax = pos[b], ay = pos[b + 1], az = pos[b + 2];
-        const bx = pos[b + 3], by = pos[b + 4], bz = pos[b + 5];
-        const cx = pos[b + 6], cy = pos[b + 7], cz = pos[b + 8];
-        const sx0 = ((ax * rx + ay * ry + az * rz) * invHalf + 1) * halfT;
-        const sy0 = ((ax * ux + ay * uy + az * uz) * invHalf + 1) * halfT;
-        const sz0 = (ax * fx + ay * fy + az * fz) * invHalf;
-        const sx1 = ((bx * rx + by * ry + bz * rz) * invHalf + 1) * halfT;
-        const sy1 = ((bx * ux + by * uy + bz * uz) * invHalf + 1) * halfT;
-        const sz1 = (bx * fx + by * fy + bz * fz) * invHalf;
-        const sx2 = ((cx * rx + cy * ry + cz * rz) * invHalf + 1) * halfT;
-        const sy2 = ((cx * ux + cy * uy + cz * uz) * invHalf + 1) * halfT;
-        const sz2 = (cx * fx + cy * fy + cz * fz) * invHalf;
-
-        let x0 = Math.max(minC, Math.floor(Math.min(sx0, sx1, sx2)));
-        let x1 = Math.min(maxC, Math.floor(Math.max(sx0, sx1, sx2)));
-        let y0 = Math.max(minC, Math.floor(Math.min(sy0, sy1, sy2)));
-        let y1 = Math.min(maxC, Math.floor(Math.max(sy0, sy1, sy2)));
-        if (x0 > x1 || y0 > y1) continue;
-        const denom = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
-        if (Math.abs(denom) < 1e-10) continue;
-        const invD = 1 / denom;
-
-        for (let py = y0; py <= y1; py++) {
-          const cyP = py + 0.5;
-          for (let px = x0; px <= x1; px++) {
-            const cxP = px + 0.5;
-            const w1 = ((cxP - sx0) * (sy2 - sy0) - (cyP - sy0) * (sx2 - sx0)) * invD;
-            const w2 = ((sx1 - sx0) * (cyP - sy0) - (sy1 - sy0) * (cxP - sx0)) * invD;
-            const w0 = 1 - w1 - w2;
-            if (w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue;
-            const z = w0 * sz0 + w1 * sz1 + w2 * sz2;
-            const zi = py * TILE_SIZE + px;
-            if (z > zbuf[zi]) {
-              zbuf[zi] = z;
-              const adr = ((ty0 + py) * ATLAS_SIZE + (tx0 + px)) * 4;
-              albedoBytes[adr + 3] = 255;
-              normalDepthBytes[adr + 3] = Math.max(0, Math.min(255, Math.round((0.5 + 0.5 * z) * 255)));
-            }
-          }
-        }
-      }
-    }
-  }
-  bleedAtlasEdges(albedoBytes, normalDepthBytes);
+  rasterizeAtlas(mesh.geometry, cardHalfExtent, albedoBytes, normalDepthBytes);
   return { albedoBytes, normalDepthBytes };
 }
 
