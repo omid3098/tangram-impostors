@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { readFile, writeFile, mkdir, mkdtemp, rename, readdir, unlink } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { readFile, writeFile, mkdir, mkdtemp, rename, readdir, unlink, lstat, open } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,9 +17,19 @@ const workers = Math.max(1, Math.min(13, availableParallelism()));
 const cpuBaker = 'deterministic-cpu';
 const radeonBaker = 'radeon-d3d11';
 
-async function withCaptureLock(out, task) {
+async function withCaptureLock(out, task, allowReadOnly = false) {
   const pending = join(out, 'renderer.json.pending');
-  await writeFile(pending, '', { flag: 'wx' });
+  try {
+    await writeFile(pending, '', { flag: 'wx' });
+  } catch (error) {
+    if (!allowReadOnly || !['EACCES', 'EPERM', 'EROFS'].includes(error.code)) throw error;
+    const locked = await lstat(pending).then(() => true, statError => {
+      if (statError.code !== 'ENOENT') throw statError;
+      return false;
+    });
+    if (locked) throw Error(`Capture is locked by ${pending}`, { cause: error });
+    return task();
+  }
   try {
     return await task();
   } finally {
@@ -50,8 +61,15 @@ async function captureAtlases(selected, out, baker) {
   }
   const path = join(out, 'renderer.json');
   const writeMetadata = async metadata => {
-    await writeFile(path + '.tmp', JSON.stringify(metadata));
-    await rename(path + '.tmp', path);
+    const temp = join(out, `renderer.json.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+    const file = await open(temp, 'wx');
+    try {
+      await file.writeFile(JSON.stringify(metadata)).finally(() => file.close());
+      await rename(temp, path);
+    } catch (error) {
+      await unlink(temp);
+      throw error;
+    }
   };
   const previousIncomplete = [...new Set(incompleteSpecies(saved))].sort();
   let firstChannel = true;
@@ -92,11 +110,12 @@ async function readCapturedAtlases(selected, allowCpuCapture) {
     assert(radeon || metadata?.baker === cpuBaker, 'Expected a Radeon D3D11 or deterministic CPU capture');
     const atlases = [];
     for (const species of selected) {
-      atlases.push(await Promise.all(['alpha', 'depth'].map(async channel =>
-        gunzipSync(await readFile(join(captureDir, species + '-' + channel + '.gz'))))));
+      const alpha = gunzipSync(await readFile(join(captureDir, species + '-alpha.gz')));
+      const depth = gunzipSync(await readFile(join(captureDir, species + '-depth.gz')));
+      atlases.push([alpha, depth]);
     }
     return { atlases, radeon };
-  });
+  }, Boolean(process.env.CUTOUT_CAPTURE_DIR));
 }
 
 async function captureCpuAtlases(selected, writeChannel) {

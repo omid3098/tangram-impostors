@@ -328,9 +328,11 @@ async function pairedReport({ navigate, run, errors }, targets, schedule) {
 async function main() {
   const schedule = focus ?? { blocks: 8, samples: 13, minSamplesPerBuild: 200, smoke: false, warmupFrames: 12 };
   const temp = await makeTemp('bench');
-  const targets = Object.fromEntries(Object.keys(files).map(build => [build, join(temp, `${build}.html`)]));
-  await Promise.all(Object.keys(files).map(build => instrumentBundle(files[build], targets[build], schedule)));
-  const report = await withChrome(temp, browser => pairedReport(browser, targets, schedule));
+  const report = await withChrome(temp, async browser => {
+    const targets = Object.fromEntries(Object.keys(files).map(build => [build, join(temp, `${build}.html`)]));
+    await Promise.all(Object.keys(files).map(build => instrumentBundle(files[build], targets[build], schedule)));
+    return pairedReport(browser, targets, schedule);
+  });
 
   const json = JSON.stringify(report, null, 2);
   if (output) {

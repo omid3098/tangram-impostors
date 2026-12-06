@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { access, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -612,13 +612,13 @@ async function fineAlphaFixture(api, html, dir) {
 
 export async function captureWireframePairs(baseline, outDir) {
   const temp = await makeTemp('wireframe');
-  const pages = await auditPages(temp, baseline);
-  await mkdir(outDir, { recursive: true });
   const captures = [];
   const poses = species.flatMap(name => [18, 70].flatMap(elevation => ['dark', 'light'].map(theme =>
     ({ name, elevation, theme, blend: true }))));
   poses.push({ name: 'broadleaf', elevation: 'marked', theme: 'dark', blend: true });
   await withChrome(temp, async ({ navigate, run }) => {
+    const pages = await auditPages(temp, baseline);
+    await mkdir(outDir, { recursive: true });
     for (const [build, path] of Object.entries(pages)) {
       await navigate(path);
       for (const pose of [...poses, ...(build === 'candidate' ? [{ name: 'broadleaf', elevation: 18, theme: 'dark', blend: false }] : [])]) {
@@ -664,8 +664,8 @@ async function main() {
   }
   const file = arg && !arg.startsWith('--') ? resolve(arg) : dist;
   if (mode === 'swiftshader') {
-    const { candidate } = await auditPages(temp);
     const report = await withChrome(temp, async ({ call, run, navigate, viewport }) => {
+      const { candidate } = await auditPages(temp);
       const live = [];
       if (!injectClip) {
         await call('Page.addScriptToEvaluateOnNewDocument', { source: `(${observeTangramValidity})()` });
@@ -736,8 +736,8 @@ async function main() {
     const calibration = mode === 'locked-calibration';
     if (calibration) assert(arg && flags.length === 1,
       'Usage: node scripts/check-cutouts.mjs locked-calibration <v2-baseline.html> <calibration.json>');
-    const pages = await auditPages(temp, arg ? resolve(arg) : baselineHtml, calibration);
     const report = await withChrome(temp, async ({ navigate, run }) => {
+      const pages = await auditPages(temp, arg ? resolve(arg) : baselineHtml, calibration);
       await navigate(pages.baseline);
       const before = await run('window.lockedViewCheck()', 600_000);
       await navigate(pages.candidate);
@@ -755,15 +755,15 @@ async function main() {
     return;
   }
   if (mode === 'forest' || mode === 'horizon') {
-    let auditFile;
-    if (mode === 'forest') ({ candidate: auditFile } = await auditPages(temp));
-    else {
-      const { outputFiles } = await build({ entryPoints: [join(root, 'scripts', 'horizon-check-page.ts')],
-        write: false, bundle: true, format: 'iife', minify: true });
-      auditFile = join(temp, 'horizon.html');
-      await writeFile(auditFile, '<!doctype html><meta charset=utf-8>' + htmlScript(outputFiles[0].text));
-    }
     const report = await withChrome(temp, async ({ run, navigate }) => {
+      let auditFile;
+      if (mode === 'forest') ({ candidate: auditFile } = await auditPages(temp));
+      else {
+        const { outputFiles } = await build({ entryPoints: [join(root, 'scripts', 'horizon-check-page.ts')],
+          write: false, bundle: true, format: 'iife', minify: true });
+        auditFile = join(temp, 'horizon.html');
+        await writeFile(auditFile, '<!doctype html><meta charset=utf-8>' + htmlScript(outputFiles[0].text));
+      }
       await navigate(auditFile);
       return run(mode === 'forest' ? `window.gpuCheck(${injectClip}, ${options.includes('--default-framebuffer')})` : 'window.horizonCheck()', 900_000);
     });
@@ -786,10 +786,11 @@ async function main() {
     const report = [];
     for (const scenario of scenarios) {
       const caseTemp = await makeTemp(scenario ?? mode);
-      const fixture = scenario === 'fine-alpha' && !api.bakedCutouts.broadleaf.fineCert.fineAlphaBlockCount
-        ? await fineAlphaFixture(api,file,caseTemp) : null;
-      const plan = fixture?.plan ?? (scenario ? tamperPlan(api, scenario) : null);
+      let fixture, plan;
       const result = await withChrome(caseTemp, async ({ call, run, navigate }) => {
+        fixture = scenario === 'fine-alpha' && !api.bakedCutouts.broadleaf.fineCert.fineAlphaBlockCount
+          ? await fineAlphaFixture(api, file, caseTemp) : null;
+        plan = fixture?.plan ?? (scenario ? tamperPlan(api, scenario) : null);
         if (fixture) {
           await navigate(fixture.file);
           await waitForApp(run);
@@ -806,7 +807,9 @@ async function main() {
         await navigate(fixture?.file ?? file, { lang: 'en' }, 'pipeline');
         await waitForApp(run);
         return run(`(${fallbackSmoke})()`);
-      }, driver);
+      }, driver).finally(async () => {
+        if (fixture) await unlink(fixture.file);
+      });
       const { tamper, rendererLabel, floorNote, pipelineNote, diagnosticNote, ...smoke } = result;
       assert.deepEqual(smoke, { triangles: 2, area: 100, samePixels: true, rendered: true, tangramFallbackActive: true,
         tangramFallbackReason: 'invalid', pipelineOpen: true, verifiedBadgeVisible: false });
