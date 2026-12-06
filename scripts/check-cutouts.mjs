@@ -361,10 +361,14 @@ async function inspectLive(views, sheet, parseCount) {
     if (path instanceof Path2D && this.canvas.matches('.diag-canvas-square')) paths.set(this.canvas, pathCounts.get(path));
     return clip.apply(this, args);
   };
+  const orbit = (key, steps) => {
+    for (let i = 0; i < steps; i++) sceneCanvas.dispatchEvent(new KeyboardEvent('keydown', { key }));
+  };
   try {
-    for (const { species, leftSteps, expected } of views) {
+    for (const { species, leftSteps, upSteps = 0, expected } of views) {
       await engine.setState({ sceneMode: 'single', species, singleMethod: 'tangram', blend: true, parallax: true, wireframe: true, spin: false });
-      for (let i = 0; i < leftSteps; i++) sceneCanvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }));
+      orbit('ArrowLeft', leftSteps);
+      orbit('ArrowUp', upSteps);
       for (const blend of [true, false, true]) {
         await engine.setState({ blend });
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -376,7 +380,7 @@ async function inspectLive(views, sheet, parseCount) {
         const diagnosticCount = diagnostics?.checkVisibility() ? parseCount(diagnostics.textContent) : null;
         const waste = dialog?.querySelector('.diag-sheet-item:last-child canvas') ?? document.querySelector('.step-card:last-child canvas');
         const displayedCount = step?.checkVisibility() ? parseCount(step.textContent) : null;
-        rows.push({ species, totalRows: snapshot.lutBytes.tangram / 20, leftSteps, expected, blend, active: snapshot.activeTriangles, tangram: snapshot.tangramActiveTriangles,
+        rows.push({ species, totalRows: snapshot.lutBytes.tangram / 20, leftSteps, upSteps, expected, blend, active: snapshot.activeTriangles, tangram: snapshot.tangramActiveTriangles,
           area: snapshot.currentShadedPct.tangram6, fallback: snapshot.tangramFallbackActive, reason: snapshot.tangramFallbackReason,
           lutBytes: snapshot.lutBytes, quality: snapshot.cutoutQuality ?? snapshot.tangramQuality,
           step: step?.textContent, displayedCount,
@@ -384,7 +388,8 @@ async function inspectLive(views, sheet, parseCount) {
           pipeline: dialog?.classList.contains('is-pipeline') ?? false, margin: margin?.checkVisibility() ? margin.textContent : null,
           verified: margin?.classList.contains('is-accent') ?? false, pipelineText: sheet === 'pipeline' ? dialog?.textContent : null });
       }
-      for (let i = 0; i < leftSteps; i++) sceneCanvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }));
+      orbit('ArrowDown', upSteps);
+      orbit('ArrowRight', leftSteps);
     }
     return rows;
   } finally {
@@ -690,9 +695,9 @@ async function main() {
     } else {
       const views = [
         { species: 'broadleaf', leftSteps: 0, expected: 6 },
-        { species: 'conifer', leftSteps: 0, expected: 5 },
-        { species: 'conifer', leftSteps: 4, expected: 4 },
-        { species: 'conifer', leftSteps: 12, expected: 3 },
+        { species: 'conifer', leftSteps: 4, expected: 5 },
+        { species: 'conifer', leftSteps: 0, upSteps: 6, expected: 4 },
+        { species: 'conifer', leftSteps: 21, upSteps: 6, expected: 3 },
         { species: 'windswept', leftSteps: 0, expected: 6 },
       ];
       for (const lang of ['en', 'fa']) for (const sheet of ['', 'diagnostics', 'pipeline']) {
