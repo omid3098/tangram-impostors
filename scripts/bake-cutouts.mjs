@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { readFile, writeFile, mkdir, mkdtemp, rename, access } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, mkdtemp, rename, access, readdir, unlink } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -14,6 +14,28 @@ const work = resolve(process.env.CUTOUT_BAKE_WORK ?? '.agent-work/tangram-v3/tmp
 const captureDir = resolve(process.env.CUTOUT_CAPTURE_DIR ?? work);
 const workers = Math.max(1, Math.min(13, availableParallelism()));
 const cpuBaker = 'deterministic-cpu';
+const radeonBaker = 'radeon-d3d11';
+
+async function captureAtlases(selected, out, baker) {
+  await mkdir(out, { recursive: true });
+  const path = join(out, 'renderer.json'), pending = path + '.pending';
+  await writeFile(pending, '', { flag: 'wx' });
+  try {
+    const saved = await readFile(path, 'utf8').then(JSON.parse, error => { if (error.code !== 'ENOENT') throw error; });
+    const savedBaker = saved?.baker ?? (radeonD3D11.test(saved?.renderer) ? radeonBaker : undefined);
+    const hasChannels = (await readdir(out)).some(name => /-(alpha|depth)\.gz$/i.test(name));
+    if (savedBaker !== baker && (saved !== undefined || hasChannels)) {
+      throw Error(`Capture directory ${out} contains a different or unidentified baker. Use a different capture directory.`);
+    }
+    await writeFile(path, JSON.stringify({ baker, inProgress: true }));
+    const renderer = await (baker === cpuBaker ? captureCpuAtlases : captureRadeonAtlases)(selected, out);
+    await writeFile(pending, JSON.stringify({ baker, renderer }));
+    await rename(pending, path);
+  } catch (error) {
+    await unlink(pending);
+    throw error;
+  }
+}
 
 async function captureCpuAtlases(selected, out) {
   const { outputFiles } = await build({
@@ -21,14 +43,12 @@ async function captureCpuAtlases(selected, out) {
     platform: 'node', format: 'esm', bundle: true, minify: true, write: false,
   });
   const { bakeOctahedralAtlases } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
-  await mkdir(out, { recursive: true });
   for (const species of selected) {
     const { albedoBytes, normalDepthBytes } = bakeOctahedralAtlases(undefined, species);
     await writeFile(join(out, species + '-alpha.gz'), gzipSync(albedoBytes));
     await writeFile(join(out, species + '-depth.gz'), gzipSync(normalDepthBytes));
     console.log(species, cpuBaker, albedoBytes.length, 'bytes/channel');
   }
-  await writeFile(join(out, 'renderer.json'), JSON.stringify({ baker: cpuBaker }));
 }
 
 async function captureRadeonAtlases(selected, out) {
@@ -126,8 +146,7 @@ async function captureRadeonAtlases(selected, out) {
       };`,
     }, bundle: true, minify: true, write: false,
   });
-  await mkdir(out, { recursive: true });
-  await withChrome(await mkdtemp(join(out, 'radeon-')), async ({ run }) => {
+  return withChrome(await mkdtemp(join(out, 'radeon-')), async ({ run }) => {
     await run(outputFiles[0].text);
     const renderer = await run('rendererLabel');
     assert.match(renderer, radeonD3D11);
@@ -144,7 +163,7 @@ async function captureRadeonAtlases(selected, out) {
       }
       console.log(species, renderer, length, 'bytes/channel');
     }
-    await writeFile(join(out, 'renderer.json'), JSON.stringify({ renderer }));
+    return renderer;
   });
 }
 
@@ -152,8 +171,7 @@ const captureMode = process.argv[2];
 const capturing = ['--capture', '--cpu-capture'].includes(captureMode);
 if (isMainThread && capturing) {
   const { values } = parseArgs({ args: process.argv.slice(3), options: { 'captures-dir': { type: 'string' } } });
-  const capture = captureMode === '--capture' ? captureRadeonAtlases : captureCpuAtlases;
-  await capture(allSpecies, resolve(values['captures-dir'] ?? captureDir));
+  await captureAtlases(allSpecies, resolve(values['captures-dir'] ?? captureDir), captureMode === '--capture' ? radeonBaker : cpuBaker);
 } else if (isMainThread) await mkdir(work, { recursive: true });
 
 async function bundleBaker() {
@@ -190,10 +208,11 @@ async function bake(pilotOnly, selected) {
   const captures = ['renderer.json', ...selected.flatMap(s => ['alpha', 'depth'].map(c => s + '-' + c + '.gz'))];
   if (!(await Promise.all(captures.map(p => access(join(captureDir, p)).then(() => true, () => false)))).every(Boolean)) {
     if (process.env.CUTOUT_CAPTURE_DIR) throw Error('Incomplete saved atlas capture at ' + captureDir);
-    await captureCpuAtlases(selected, captureDir);
+    await captureAtlases(selected, captureDir, cpuBaker);
   }
   const metadata = JSON.parse(await readFile(join(captureDir, 'renderer.json'), 'utf8'));
-  const radeon = metadata.baker !== cpuBaker && radeonD3D11.test(metadata.renderer);
+  assert(!metadata.inProgress, 'Incomplete saved atlas capture at ' + captureDir);
+  const radeon = (metadata.baker === undefined || metadata.baker === radeonBaker) && radeonD3D11.test(metadata.renderer);
   assert(radeon || metadata.baker === cpuBaker, 'Expected a Radeon D3D11 or deterministic CPU capture');
   const speciesData = {};
   let baseline;
@@ -270,9 +289,9 @@ async function bake(pilotOnly, selected) {
     await writeFile(join(work, 'pilot-' + species + '.json'), JSON.stringify(summary, null, 2));
     if (species === 'broadleaf') {
       const fixture = timings.find(r => r.row === 4186);
-      const frozenRadeonPixels = api.replayFrozen(fixture.bytes, speciesData[species].a, speciesData[species].d);
+      const frozenCapturePixels = api.replayFrozen(fixture.bytes, speciesData[species].a, speciesData[species].d);
       assert.throws(() => api.replayFrozen(fixture.bytes, speciesData[species].a, speciesData[species].d, true), /of [1-9][0-9]* missed/);
-      console.log(JSON.stringify({ frozenRadeonPixels, clippedControlRejected: true }));
+      console.log(JSON.stringify({ frozenCapturePixels, clippedControlRejected: true }));
     }
     // Worker times include simultaneous CPU contention; initialization happens once per worker in the full bake.
     const summedMs = timings.reduce((sum, r) => sum + r.ms, 0);
@@ -338,7 +357,7 @@ async function bake(pilotOnly, selected) {
       tangramBytes: bytes.length, tangramBase64: entries[species].tangramV3Base64.length, legacyBytes: compact.length,
       minAngle: min('angle'), minGuardAngle: min('guardAngle'), CPU: true, Radeon: radeon, frozenPixels: sum('frozenPixels')
     };
-    if (species === 'broadleaf') report.frozenRadeonPixels = api.replayFrozen(bytes.subarray(4186*20,4187*20), a, d);
+    if (species === 'broadleaf') report.frozenCapturePixels = api.replayFrozen(bytes.subarray(4186*20,4187*20), a, d);
     reports.push(report); console.log(JSON.stringify(report));
   }
   const source = printBaked(entries);
