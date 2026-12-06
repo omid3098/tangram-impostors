@@ -6,6 +6,9 @@ export interface AdaptiveFitOptions {
   smallerTriTolerance?: number
   speciesHint?: 'broadleaf' | 'conifer' | 'windswept'
   clearanceUv?: number
+  uprightCard?: boolean
+  witnessPoses?: readonly (readonly FitWitness[])[]
+  incumbent?: Uint8Array
 }
 type Point = [number, number]
 type Tri = [number, number, number]
@@ -321,7 +324,7 @@ function checkEdge(env: Profile, a: Point, b: Point) {
 
 type Probe = [number, number, number, number]
 const id = (p: Point) => p[0] * 256 + p[1]
-function hitProbe(witnesses: readonly FitWitness[]) {
+function poseProbe(witnesses: readonly FitWitness[]) {
   const buckets: Probe[][] = Array.from({length: 256}, () => [])
   const bin = (x: number) => clamp(Math.floor(x / 16), 0, 15)
   for (const {x, y} of witnesses) {
@@ -353,6 +356,11 @@ function hitProbe(witnesses: readonly FitWitness[]) {
     cache.set(key, hit)
     return hit
   }
+}
+
+function hitProbe(witnesses: readonly FitWitness[], poses: readonly (readonly FitWitness[])[] = []) {
+  const probes = [witnesses, ...poses].map(poseProbe)
+  return (a: Point, b: Point, c: Point) => probes.every(test => test(a,b,c))
 }
 
 // The smallest angle is opposite the shortest side, hence has the largest dot product.
@@ -421,6 +429,30 @@ function sideBound(env: Profile, v: Point, y: number, side: number) {
   const bound = ax + slope * dy
   env.bounds.set(key, bound)
   return bound
+}
+
+// Each side has a foot, a concave neck, a branch extremum and a flat-cap endpoint.
+// Construct supporting segments from both ends. Two independently chosen neck heights
+// allow a leaning trunk. A common cap endpoint gives the five-triangle variant.
+function trunkCrownSeeds(env: Profile, bottom: number, top: number, offer: Offer) {
+  const tip = env.strips.at(-1)!
+  for (const tx of [undefined,Math.round((tip.x0+tip.x1)/2)]) {
+    const sides = [-1,1].map(side => {
+      const byCount: Chain[][] = Array.from({length:7},()=>[])
+      shoulderChains(env,{bottom,top,tx},side,byCount,true)
+      const unique: Chain[]=[]
+      for (const path of byCount[4].sort((a,b)=>a.cost-b.cost)) {
+        const [foot,neck,crown]=path.p
+        if (side*cross(foot,neck,crown)>=0 || unique.some(q=>q.p.every(([x,y],i)=>
+          Math.abs(x-path.p[i][0])+Math.abs(y-path.p[i][1])<=5))) continue
+        unique.push(path)
+        if (unique.length===32) break
+      }
+      return unique
+    })
+    for (const l of sides[0]) for (const r of sides[1])
+      offer([...r.p,...l.p.slice(0,tx===undefined ? 4 : 3).reverse()])
+  }
 }
 
 function shoulderChains(env: Profile, cap: Cap, side: number, chains: Chain[][], flat: boolean) {
@@ -958,9 +990,15 @@ export function fitTangram(boxes: readonly ClosedBox[], witnesses: readonly FitW
   })) return invalidRow(supportArea)
   const env = profile(boxes, margin * scale + 1e-10)
   const foot = env.strips.filter(s => s.y0 < env.bottom + env.height * 0.25)
-  const hasStem = opts.speciesHint === 'broadleaf' && foot.length > 0 &&
+  const hasStem = opts.speciesHint !== 'conifer' && opts.uprightCard !== false && foot.length > 0 &&
     Math.max(...foot.map(s=>s.x1)) - Math.min(...foot.map(s=>s.x0)) < 0.45 * env.width
-  const hit = hitProbe(witnesses), solve = triangulator(Math.tan(degrees * Math.PI / 180), hit)
+  const hit = hitProbe(witnesses, opts.witnessPoses), triangulate = triangulator(Math.tan(degrees * Math.PI / 180), hit)
+  const cap = opts.uprightCard !== undefined
+  // Neither 0 nor 1 is on the byte lattice. If the certificate reaches the
+  // card edge, the next outward byte is required for positive clearance.
+  const bottom = Math.floor(env.bottom), roof = Math.ceil(env.top)
+  const bounded = (p: Point[]) => !cap || p.every(v => v[1] >= bottom && v[1] <= roof)
+  const solve = (p: Point[], cost: number) => bounded(p) ? triangulate(p,cost) : null
   const seeds: Candidate[][] = Array.from({length: 9}, () => []), enclosures: Candidate[] = []
   // Charge an overshooting canopy tip in proportion to the tree width, in byte-grid area units.
   // Prefix sums integrate the extra width beside thin parts of the silhouette in O(vertices).
@@ -985,6 +1023,7 @@ export function fitTangram(boxes: readonly ClosedBox[], witnesses: readonly FitW
   const score = (c: Candidate) => objective(c.p, c.area)
   const rank = (a: Candidate, b: Candidate) => a.empty - b.empty || score(a) - score(b)
   function offer(p: Point[]): Candidate | null {
+    if (!bounded(p)) p=p.map(([x,y])=>[x,clamp(y,bottom,roof)])
     const n = p.length, cost = area(p), pool = seeds[n], last = pool[2]
     if (cost <= 0 || (last?.empty === 0 && score(last) <= cost)) return null
     if (p.some(([x, y]) => !Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x > 255 || y > 255)) return null
@@ -1010,18 +1049,64 @@ export function fitTangram(boxes: readonly ClosedBox[], witnesses: readonly FitW
     if (fit) enclosures.push(fit)
     return fit
   })
-  if (hasStem) flatStemSeeds(env, offer)
+  const waistSeeds: Candidate[] = []
+  if (hasStem) {
+    trunkCrownSeeds(env,bottom,roof,p => {
+      const n=p.length, cost=area(p)
+      if (waistSeeds.length>=12 && objective(p,cost)>=score(waistSeeds.at(-1)!)) return null
+      const ti=[0,1,n-2,n-1], ci=Array.from({length:n-2},(_,i)=>i+1)
+      const trunk=ti.map(i=>p[i]), crown=ci.map(i=>p[i])
+      if (trunk.some((v,i)=>cross(v,trunk[(i+1)%4],trunk[(i+2)%4])<=0)) return null
+      const a=solve(trunk,area(trunk)), b=solve(crown,area(crown))
+      if (!a || !b || a.empty || b.empty || !simple(p,cross) ||
+        !p.every((v,i)=>clearEdge(env,v,p[(i+1)%n])) || !env.components.every(([x,y])=>inside(p,x,y))) return null
+      const triangles=[...a.triangles.map(t=>t.map(i=>ti[i]) as Tri),...b.triangles.map(t=>t.map(i=>ci[i]) as Tri)]
+      const seed={p,triangles,area:cost,empty:0}
+      waistSeeds.push(seed)
+      waistSeeds.sort(rank)
+      if (waistSeeds.length>12) waistSeeds.pop()
+      return seed
+    })
+    flatStemSeeds(env, offer)
+  }
   crownSeeds(env, offer, opts.speciesHint)
   chainSeeds(env, opts.speciesHint, offer)
   // The byte grid is square. Sideways sweeps find tilted crown edges and
   // independently sloped trunk shoulders missed by the horizontal strips.
   const turned = opts.speciesHint === 'broadleaf'
     ? profile(boxes.map(b => ({x0:1-b.y1,x1:1-b.y0,y0:b.x0,y1:b.x1})), margin*scale+1e-10) : undefined
-  const turnSolve = turned && triangulator(Math.tan(degrees*Math.PI/180),hitProbe(witnesses.map(w=>({x:1-w.y,y:w.x}))))
+  const rotate = (w: FitWitness) => ({x:1-w.y,y:w.x})
+  const turnSolve = turned && triangulator(Math.tan(degrees*Math.PI/180),hitProbe(witnesses.map(rotate),opts.witnessPoses?.map(p=>p.map(rotate))))
   if (turned) {
     chainSeeds(turned,opts.speciesHint,p => offer(p.map(([x,y])=>[y,255-x])))
   }
   const candidates: Candidate[] = [...enclosures]
+  if (opts.incumbent) {
+    const mesh=decodeAdaptiveMesh(opts.incumbent)
+    const p=mesh.boundary.map(i=>mesh.vertices[i].map(v=>Math.round(toByte(v))) as Point)
+    const seed=offer(p)
+    if (seed) candidates.push(seed)
+    // The tight cap can cut a pointed corner into a short horizontal edge.
+    // Keep both intersections, then try omitting each remaining corner in turn.
+    let clipped=p
+    for (const [y,side] of [[bottom,1],[roof,-1]]) {
+      const points: Point[]=[]
+      for (let i=0;i<clipped.length;i++) {
+        const a=clipped[i], b=clipped[(i+1)%clipped.length]
+        if ((a[1]-y)*side>=0) points.push(a)
+        if ((a[1]-y)*(b[1]-y)<0) {
+          const x=a[0]+(b[0]-a[0])*(y-a[1])/(b[1]-a[1])
+          points.push([b[1]>a[1]?Math.ceil(x):Math.floor(x),y])
+        }
+      }
+      clipped=points
+    }
+    if (clipped.length>=5 && clipped.length<=9) for (const shape of clipped.length<=8?[clipped]:
+      clipped.map((_,i)=>clipped.filter((_,j)=>i!==j))) {
+      const c=offer(shape)
+      if (c) candidates.push(c)
+    }
+  }
   for (const pool of seeds) {
     const tightened = pool.map(seed => polish(seed, env, solve, seed.area / scale ** 2 - supportArea > tolerance))
     candidates.push(...pool, ...tightened)
@@ -1034,10 +1119,10 @@ export function fitTangram(boxes: readonly ClosedBox[], witnesses: readonly FitW
     if (lead && lead.p.length < 8) splitSeed(lead, env, offer)
     if (lead && lead.area / scale ** 2 - supportArea > tolerance) candidates.push(polish(lead, env, solve, true))
   }
-  if (opts.speciesHint === 'broadleaf') {
+  {
     // Intersect a pointed candidate with the certified top. If the bevel needs a ninth
     // vertex, try removing one corner. Every proposal still goes through the same proof.
-    const top = Math.ceil(env.top)
+    const top = roof
     for (const seed of candidates.slice()) {
       if (seed.p.every(v => v[1] <= top)) continue
       const capped: Point[] = []
@@ -1065,6 +1150,17 @@ export function fitTangram(boxes: readonly ClosedBox[], witnesses: readonly FitW
       const capObjective = (p: Point[], cost: number) => p.some(v => v[1] > roof) ? Infinity : objective(p,cost)
       for (const seed of capped) candidates.push(polish(seed, env, solve, true, capObjective))
     }
+  }
+  const waists = (p: Point[]) => p.filter((v,i) =>
+    v[1] < env.bottom+0.53*env.height && cross(p[(i+p.length-1)%p.length],v,p[(i+1)%p.length]) < 0)
+  const bilateral = (p: Point[]) => {
+    const necks = waists(p)
+    return necks.length === 2 && Math.abs(necks[0][0]-necks[1][0]) > 2
+  }
+  if (waistSeeds.length) {
+    const neckObjective = (p: Point[], cost: number) => bounded(p) && bilateral(p) ? objective(p,cost) : Infinity
+    const best = waistSeeds.sort(rank).slice(0,4)
+    for (const seed of best) candidates.push(seed,polish(seed,env,solve,true,neckObjective))
   }
   // The proposal envelope has a numerical pad; it can protrude past the byte band even
   // when the original box has exactly the required clearance. Certify these directly.
@@ -1108,14 +1204,9 @@ export function fitTangram(boxes: readonly ClosedBox[], witnesses: readonly FitW
       triedRemoval = true
       continue
     }
-    let batch = candidates.filter(c => c.empty === empty)
-    if (hasStem) {
-      const areaBudget = Math.min(...batch.map(c => c.area)) * 1.035
-      const flat = batch.filter(c => c.area <= areaBudget && c.p.every(v => v[1] <= Math.ceil(env.top)))
-      if (flat.length) batch = flat
-    }
-    const limit = Math.min(...batch.map(score)) + tolerance * scale ** 2
-    const chosen = batch.filter(c => score(c) <= limit).sort((a, b) => a.p.length - b.p.length || rank(a,b))[0]
+    const batch = candidates.filter(c => c.empty === empty)
+    const limit = Math.min(...batch.map(c=>c.area)) + tolerance * scale ** 2
+    const chosen = batch.filter(c => c.area <= limit).sort((a,b) => a.p.length-b.p.length || a.area-b.area)[0]
     const uv = chosen.p.map(([x, y]): Point => [fromByte(x), fromByte(y)])
     const bytes = encodeAdaptiveMesh(uv, chosen.triangles), mesh = decodeAdaptiveMesh(bytes)
     const proof = verifyExactBoxUnionCoverage(mesh.vertices, mesh.triangles, boxes)

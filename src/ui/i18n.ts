@@ -1,5 +1,4 @@
 import {
-  ATLAS_GRID,
   ATLAS_SIZE,
   CUTOUT_CELLS,
   FAR_LUT_WIDTH,
@@ -177,7 +176,7 @@ export interface Strings {
     meshActionIdle: string;
     meshActionActive: string;
     atlasTitle: string;
-    atlasStat: string;
+    atlasStat: (azDeg: number, elDeg: number) => string;
     wasteTitle: string;
     wasteTitleMesh: string;
     wasteStat: (
@@ -293,11 +292,13 @@ export interface Strings {
 
 const ATLAS_DIM_FA = isoToken(`${ATLAS_SIZE}×${ATLAS_SIZE}`, 'fa');
 const TILE_DIM_FA = isoToken(`${TILE_SIZE}×${TILE_SIZE}`, 'fa');
-const GRID_DIM_FA = isoToken(`${ATLAS_GRID}×${ATLAS_GRID}`, 'fa');
 
 const ATLAS_DIM_EN = `${ATLAS_SIZE}×${ATLAS_SIZE}`;
 const TILE_DIM_EN = `${TILE_SIZE}×${TILE_SIZE}`;
-const GRID_DIM_EN = `${ATLAS_GRID}×${ATLAS_GRID}`;
+
+function normalizeAzimuthDeg(azDeg: number): number {
+  return ((Math.round(azDeg) % 360) + 360) % 360;
+}
 
 const FA_STRINGS: Strings = {
   pageTitle: 'برچسب تاشوی درخت — Folding Cutout Trees',
@@ -365,7 +366,8 @@ const FA_STRINGS: Strings = {
     meshActionIdle: 'پیش‌نمایش مدل',
     meshActionActive: 'در حال نمایش',
     atlasTitle: '۲. عکس از ۶۴ زاویه',
-    atlasStat: `شبکهٔ ${GRID_DIM_FA} نما`,
+    atlasStat: (azDeg, elDeg) =>
+      `${formatDeg(normalizeAzimuthDeg(azDeg), 'fa')} افقی، ${formatDeg(elDeg, 'fa')} ارتفاع`,
     wasteTitle: '۳. برش و هوای هدررفته',
     wasteTitleMesh: '۳. خود مدل سه‌بعدی',
     wasteStat: (method, tris, pct, isFallback = false) => {
@@ -400,7 +402,7 @@ const FA_STRINGS: Strings = {
           if (tris < 6) {
             return `یه چندضلعی آزاد ${isoToken(formatInt(tris + 2, 'fa'), 'fa')} گوشه (${isoToken(`${formatInt(tris, 'fa')} از ۶`, 'fa')} مثلث) تنگِ دور درخت نشسته و ${isoToken(formatInt(6 - tris, 'fa'), 'fa')} مثلثِ اضافی خودکار حذف شده.`;
           }
-          return `یه ${isoToken('۸', 'fa')} ضلعی آزاد (هر ${isoToken('۶', 'fa')} مثلث) با حاشیهٔ دقیق و بدون مثلث‌های نازک، تنگِ دور تنه و تاج درخت نشسته.`;
+          return `یه چندضلعی آزاد ${isoToken('۸', 'fa')} گوشه (همهٔ ${isoToken('۶', 'fa')} مثلث) با حاشیهٔ ایمنی تأییدشده و زاویه‌های کنترل‌شده دور تنه و تاج درخت نشسته.`;
         }
         case 'far1':
           if (isFallback || (activeTris !== undefined && activeTris >= 2)) {
@@ -544,14 +546,12 @@ const FA_STRINGS: Strings = {
       totalOpaquePx,
       certifiedModes,
     ) => {
-      const modes = blendedOnly ? 2 : 6;
-      const poses = Math.max(1, Math.round(testedViews / modes));
       const modePart = blendedOnly
-        ? `${isoToken('2', 'fa')} حالت «ترکیب + عمق» (لبهٔ نرم و برش)`
+        ? 'حالت «ترکیب + عمق» با پوشش آلفا و برش آلفا'
         : certifiedModes === 'all'
-          ? `${isoToken('6', 'fa')} حالت شیدر با ترکیب، لبهٔ نرم و عمق`
+          ? 'همهٔ حالت‌های ترکیب، پوشش آلفا و عمق'
           : `«ترکیب + عمق» روی جدول فشرده و کارت امن ${isoToken('۲', 'fa')} مثلثی وقتی هرکدوم خاموشه`;
-      const scope = `${isoToken(formatInt(testedViews, 'fa'), 'fa')} حالت آزمایش‌شده (${isoToken(formatInt(poses, 'fa'), 'fa')} زاویه و فاصله، ${modePart}) و ${isoToken(formatInt(totalOpaquePx, 'fa'), 'fa')} پیکسل درخت`;
+      const scope = `${isoToken(formatInt(testedViews, 'fa'), 'fa')} زاویهٔ آزمایش‌شده (${modePart}؛ ${isoToken(formatInt(totalOpaquePx, 'fa'), 'fa')} پیکسل درخت)`;
       if (tangram6CutoffPx === 0 && tangramFar1CutoffPx === 0) {
         return `توی ${scope}، تانگرام ${isoToken('۳–۶', 'fa')} مثلثی (ترکیب + عمق) و برش ۱ مثلثی دور صفر پیکسل بریده داشتن:`;
       }
@@ -564,10 +564,9 @@ const FA_STRINGS: Strings = {
     cutoffRow: (label, px) => `${label}: ${formatInt(px, 'fa')} پیکسل بریده`,
     qualityMargin: (quality) => {
       const rows = isoToken(formatInt(quality.totalRows, 'fa'), 'fa');
-      const msaa = isoToken(`${quality.verifiedMsaaSamples ?? 4}× MSAA`, 'fa');
+      const edgeSmooth = `لبهٔ نرم ${isoToken(formatInt(quality.verifiedMsaaSamples ?? 4, 'fa'), 'fa')} برابر`;
       const minAngle = isoToken(`${formatDecimal(quality.minAngleDeg, 1, 'fa')}°`, 'fa');
-      const gpu = isoToken('GPU', 'fa');
-      const gpuAngle = isoToken(
+      const guardAngle = isoToken(
         `${formatDecimal(quality.minAngleRuntimeGuardDeg ?? quality.minAngleGuard24Deg, 1, 'fa')}°`,
         'fa',
       );
@@ -576,7 +575,7 @@ const FA_STRINGS: Strings = {
       const minTris = quality.minActiveTriangles ?? 3;
       const triRange = isoToken(`${formatInt(minTris, 'fa')}–۶`, 'fa');
       const certScope = quality.certifiedModes === 'all' ? '' : ' · ترکیب + عمق';
-      return `جدول تأییدشدهٔ ${triRange} مثلثی (${rows} ردیف · ${msaa}${certScope}): کمترین زاویه ${minAngle} (با حاشیهٔ ${gpu} دست‌کم ${gpuAngle}) · بیشترین کشیدگی ${maxAspect} · ${slivers} مثلث نازک`;
+      return `جدول تأییدشدهٔ ${triRange} مثلثی (${rows} ردیف · ${edgeSmooth}${certScope}): کمترین زاویه ${minAngle} (با لبهٔ نرم سخت‌افزاری دست‌کم ${guardAngle}) · بیشترین کشیدگی ${maxAspect} · ${slivers} مثلث نازک`;
     },
     qualityFallback: (reason) =>
       reason === 'mode'
@@ -587,7 +586,7 @@ const FA_STRINGS: Strings = {
       return [
         `کارت گرافیک گوشه‌های ${isoToken('۳–۶', 'fa')} مثلث آزاد رو از جدول ${formatTangramLutDims(currentTangramLutBytes, 'fa')} (شبکهٔ ${isoToken(`${CUTOUT_CELLS}×${CUTOUT_CELLS}`, 'fa')}، حالت ترکیب + عمق) و مثلث دور رو از ${formatFarLutDims(currentFarLutBytes, 'fa')} می‌خونه؛ مثلث‌های اضافه خودکار صفر می‌شن و با خاموش شدن ترکیب یا عمق، کارت امن ${isoToken('۲', 'fa')} مثلثی فعال می‌شه.`,
         'وقتی درخت‌های جنگل خیلی روی هم بیفتن، لبه‌های شفافِ دور برگ هنوز کمی رنگ‌کردن اضافه دارن؛ تانگرام این فضا رو خیلی کم می‌کنه ولی صفرش نمی‌کنه.',
-        'برای اینکه سایهٔ درخت هم دقیقاً هم‌شکل برش تاشو باشه، همین جابه‌جایی گوشه‌ها رو توی مرحلهٔ رسم سایه هم بذار.',
+        `برای سایهٔ جهت‌دار، این نسخه به‌جای برش تانگرام از کارت کامل ${isoToken('۲', 'fa')} مثلثی امن استفاده می‌کنه تا سایه از زاویهٔ نور هیچ‌وقت بریده نشه.`,
       ];
     },
   },
@@ -662,7 +661,8 @@ const EN_STRINGS: Strings = {
     meshActionIdle: 'Preview 3D',
     meshActionActive: 'Viewing 3D',
     atlasTitle: '2. 64-Angle Sheet',
-    atlasStat: `${GRID_DIM_EN} view grid`,
+    atlasStat: (azDeg, elDeg) =>
+      `${formatDeg(normalizeAzimuthDeg(azDeg), 'en')} az, ${formatDeg(elDeg, 'en')} el`,
     wasteTitle: '3. Cutout & Waste',
     wasteTitleMesh: '3. Full 3D Model',
     wasteStat: (method, tris, pct, isFallback = false) => {
@@ -699,7 +699,7 @@ const EN_STRINGS: Strings = {
             const unused = 6 - tris;
             return `A tight ${formatInt(tris + 2, 'en')}-corner cutout (${formatInt(tris, 'en')} of 6 triangles) hugs the tree; ${formatInt(unused, 'en')} unused ${unused === 1 ? 'triangle collapses' : 'triangles collapse'} to zero.`;
           }
-          return 'An 8-corner free polygon (all 6 triangles) wraps the trunk and canopy tightly with verified margin and no thin slivers.';
+          return 'An 8-corner polygon (all 6 triangles) fits the trunk and canopy with a verified safety margin and bounded triangle angles.';
         }
         case 'far1':
           if (isFallback || (activeTris !== undefined && activeTris >= 2)) {
@@ -846,14 +846,12 @@ const EN_STRINGS: Strings = {
       totalOpaquePx,
       certifiedModes,
     ) => {
-      const modes = blendedOnly ? 2 : 6;
-      const poses = Math.max(1, Math.round(testedViews / modes));
       const modePart = blendedOnly
-        ? '2 Blend + Parallax modes (A2C & cutoff)'
+        ? 'Blend + Parallax with alpha-to-coverage & alpha cutoff'
         : certifiedModes === 'all'
-          ? '6 shader modes: Blend, A2C, Parallax'
-          : 'Blend + Parallax on tight LUT, safe 2-tri card when either is off';
-      const scope = `${formatInt(testedViews, 'en')} holdout checks (${formatInt(poses, 'en')} camera poses, ${modePart}; ${formatInt(totalOpaquePx, 'en')} opaque tree pixels)`;
+          ? 'all Blend, alpha-to-coverage & Parallax modes'
+          : 'Blend + Parallax on the tight table, safe 2-tri card when either is off';
+      const scope = `${formatInt(testedViews, 'en')} camera poses (${modePart}; ${formatInt(totalOpaquePx, 'en')} opaque tree pixels)`;
       if (tangram6CutoffPx === 0 && tangramFar1CutoffPx === 0) {
         return `Zero cut-off pixels for Tangram 3–6 (Blend + Parallax) and Far 1 across ${scope}:`;
       }
@@ -866,9 +864,9 @@ const EN_STRINGS: Strings = {
     cutoffRow: (label, px) => `${label}: ${formatInt(px, 'en')} cut-off px`,
     qualityMargin: (quality) => {
       const rows = formatInt(quality.totalRows, 'en');
-      const msaa = `${quality.verifiedMsaaSamples ?? 4}× MSAA`;
+      const edgeSmooth = `${formatInt(quality.verifiedMsaaSamples ?? 4, 'en')}× edge smoothing`;
       const minAngle = `${formatDecimal(quality.minAngleDeg, 1, 'en')}°`;
-      const gpuAngle = `${formatDecimal(
+      const guardAngle = `${formatDecimal(
         quality.minAngleRuntimeGuardDeg ?? quality.minAngleGuard24Deg,
         1,
         'en',
@@ -877,7 +875,7 @@ const EN_STRINGS: Strings = {
       const sliverWord = quality.sliverCount === 1 ? 'sliver' : 'slivers';
       const minTris = quality.minActiveTriangles ?? 3;
       const certScope = quality.certifiedModes === 'all' ? '' : ' · Blend + Parallax';
-      return `Verified ${formatInt(minTris, 'en')}–6 tri table (${rows} rows · ${msaa}${certScope}): min angle ${minAngle} baked (${gpuAngle} GPU AA) · max aspect ${maxAspect} · ${formatInt(quality.sliverCount, 'en')} ${sliverWord}`;
+      return `Verified ${formatInt(minTris, 'en')}–6 tri table (${rows} rows · ${edgeSmooth}${certScope}): min angle ${minAngle} baked (${guardAngle} with hardware edge smoothing) · max aspect ${maxAspect} · ${formatInt(quality.sliverCount, 'en')} ${sliverWord}`;
     },
     qualityFallback: (reason) =>
       reason === 'mode'
@@ -888,7 +886,7 @@ const EN_STRINGS: Strings = {
       return [
         `The GPU vertex shader reads the ${formatTangramLutDims(currentTangramLutBytes, 'en')} table (${CUTOUT_CELLS}×${CUTOUT_CELLS} grid, Blend + Parallax) to place 3–6 free-vertex triangles (and ${formatFarLutDims(currentFarLutBytes, 'en')} for Far 1); unused triangle slots collapse to zero automatically, and turning Blend or Parallax off falls back to a safe 2-tri card.`,
         'In dense overlapping forests, transparent margins still cause some overdraw; tight cutouts shrink wasted shading sharply without eliminating overlap.',
-        'For cutout-matched shadows in Three.js, Unity, or Godot, share the same vertex folding inside the shadow-caster pass.',
+        'Directional shadows use the safe 2-triangle full card rather than the Tangram cutout mesh, so shadow silhouettes never clip from the light direction.',
       ];
     },
   },

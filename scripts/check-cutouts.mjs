@@ -436,8 +436,9 @@ async function cpuApi(temp) {
   const { outputFiles } = await build({
     stdin: { contents: `
       export { denseTangramHoldout } from './scripts/cutout-holdout';
+      export { auditTriangleWitnesses } from './scripts/cutout-baker';
       export { bakedCutouts } from './src/core/baked-cutouts';
-      export { decodeFineAtlasCertificate, FINE_ALPHA_CAPS, validateAtlasCertificate, validateLiveFineAtlasCertificate } from './src/core/cutout-layout';
+      export { encodeFineAtlasCertificate, decodeFineAtlasCertificate, FINE_ALPHA_CAPS, validateAtlasCertificate, validateLiveFineAtlasCertificate } from './src/core/cutout-layout';
     `, resolveDir: root },
     bundle: true, format: 'esm', platform: 'node', write: false,
   });
@@ -519,6 +520,28 @@ function tamperAtlas(plan) {
   };
 }
 
+async function fineAlphaFixture(api, html, dir) {
+  const { atlas, fineCert } = api.bakedCutouts.broadleaf;
+  const { pixel } = tamperPlan(api, 'coarse-alpha');
+  const texel = (pixel-3)/4, x = texel % 2048, y = Math.floor(texel/2048);
+  const bit = (y%4)*4 + x%4, offset = ((y>>2)*512+(x>>2))*4;
+  const coarse = gunzipSync(Buffer.from(atlas,'base64'));
+  coarse.writeUInt16LE(coarse.readUInt16LE(offset) | (1 << bit),offset);
+  const blockId = ((y>>8)*8+(x>>8))*4096 + ((y%256)>>2)*64 + ((x%256)>>2);
+  const codes = Array.from({length:16}, (_,i) => i === bit ? 0 : 3);
+  const encoded = api.encodeFineAtlasCertificate({grid:8,tileSize:256,fineAlpha:[{blockId,codes}],fineDepth:[]});
+  const entry = {atlas:gzipSync(coarse).toString('base64'),fineCert:{...fineCert,
+    fineAlphaBlockCount:1,fineAlphaBase64:encoded.fineAlphaBase64}};
+  const source = await readFile(html,'utf8');
+  const token = 'fineAlphaBlockCount:0,fineAlphaBase64:"",fineDepthBlockCount:'+fineCert.fineDepthBlockCount+',';
+  assert.equal(source.split(token).length,2);
+  assert.equal(source.split(atlas).length,2);
+  const file = join(dir,'fine-alpha.html');
+  await writeFile(file,source.replace(atlas,entry.atlas).replace(token,
+    'fineAlphaBlockCount:1,fineAlphaBase64:"'+encoded.fineAlphaBase64+'",fineDepthBlockCount:'+fineCert.fineDepthBlockCount+','));
+  return {file, plan:tamperPlan({...api,bakedCutouts:{broadleaf:entry}},'fine-alpha')};
+}
+
 export async function captureWireframePairs(baseline, outDir) {
   const temp = await makeTemp('wireframe');
   const pages = await auditPages(temp, baseline);
@@ -546,18 +569,21 @@ export async function captureWireframePairs(baseline, outDir) {
 async function main() {
   const [mode = 'forest', arg, ...flags] = process.argv.slice(2);
   const controls = ['coarse-alpha', 'coarse-depth', 'fine-alpha', 'fine-depth'];
-  const usage = 'Usage: node scripts/check-cutouts.mjs [holdout|forest|horizon|locked|standalone|missing-api|rejected-certificate|race|triangles|capture]';
-  assert(['holdout', 'forest', 'horizon', 'locked', 'standalone', 'missing-api', 'rejected-certificate', 'race', 'triangles', 'capture'].includes(mode), usage);
+  const usage = 'Usage: node scripts/check-cutouts.mjs [holdout|witnesses|forest|horizon|locked|standalone|missing-api|rejected-certificate|race|triangles|capture]';
+  assert(['holdout', 'witnesses', 'forest', 'horizon', 'locked', 'standalone', 'missing-api', 'rejected-certificate', 'race', 'triangles', 'capture'].includes(mode), usage);
   const options = [arg, ...flags].filter(Boolean);
   const injectClip = options.includes('--inject-clip');
   const temp = await makeTemp(mode);
-  if (mode === 'holdout') {
-    const { denseTangramHoldout, bakedCutouts } = await cpuApi(temp);
+  if (mode === 'holdout' || mode === 'witnesses') {
+    const { denseTangramHoldout, auditTriangleWitnesses, bakedCutouts } = await cpuApi(temp);
     const atlasDir = resolve(options.find(value => !value.startsWith('--')) ?? join(work, 'tmp-s5'));
     for (const name of injectClip ? ['broadleaf'] : species) {
       const [alpha, depth] = await Promise.all(['alpha', 'depth'].map(async channel =>
         gunzipSync(await readFile(join(atlasDir, `${name}-${channel}.gz`)))));
-      console.log(JSON.stringify(await denseTangramHoldout(name, alpha, depth, { quick: options.includes('--quick'), injectClip }, bakedCutouts[name])));
+      const payload = bakedCutouts[name];
+      console.log(JSON.stringify(mode === 'witnesses' ? auditTriangleWitnesses(name,
+        Buffer.from(payload.tangramV3Base64,'base64'),alpha,depth,payload.nearSplitR) :
+        await denseTangramHoldout(name, alpha, depth, { quick: options.includes('--quick'), injectClip }, payload)));
     }
     return;
   }
@@ -620,17 +646,25 @@ async function main() {
     const scenarios = api ? controls : [null];
     const report = [];
     for (const scenario of scenarios) {
-      if (scenario === 'fine-alpha' && api.bakedCutouts.broadleaf.fineCert.fineAlphaBlockCount === 0) {
-        report.push({ scenario, status: 'unavailable', reason: 'The production Broadleaf certificate contains no fine alpha blocks' });
-        process.exitCode = 1;
-        continue;
-      }
       const caseTemp = await makeTemp(scenario ?? mode);
-      const plan = scenario ? tamperPlan(api, scenario) : null;
+      const fixture = scenario === 'fine-alpha' && !api.bakedCutouts.broadleaf.fineCert.fineAlphaBlockCount
+        ? await fineAlphaFixture(api,file,caseTemp) : null;
+      const plan = fixture?.plan ?? (scenario ? tamperPlan(api, scenario) : null);
       const result = await withChrome(caseTemp, async ({ call, run, navigate }) => {
+        if (fixture) {
+          await navigate(fixture.file);
+          await waitForApp(run);
+          const clean = await run(`(async () => {
+            const engine = window.__tangramDebug;
+            await engine.setState({singleMethod:'tangram',blend:true,parallax:true,spin:false});
+            const { activeTriangles, tangramFallbackReason } = engine.snapshot;
+            return { activeTriangles, tangramFallbackReason };
+          })()`);
+          assert(clean.activeTriangles >= 3 && clean.tangramFallbackReason === 'none', 'Clean fine-alpha fixture rejected');
+        }
         const source = plan ? `(${tamperAtlas})(${JSON.stringify(plan)})` : 'delete window.DecompressionStream';
         await call('Page.addScriptToEvaluateOnNewDocument', { source });
-        await navigate(file, { lang: 'en' }, 'pipeline');
+        await navigate(fixture?.file ?? file, { lang: 'en' }, 'pipeline');
         await waitForApp(run);
         return run(`(${fallbackSmoke})()`);
       });
@@ -676,4 +710,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   await main();
 }
 
-export { parseActiveTriangles, tamperPlan, cpuApi };
+export { parseActiveTriangles, tamperPlan, cpuApi, fineAlphaFixture };

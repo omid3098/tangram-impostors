@@ -574,7 +574,7 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
   // Diagnostic canvases (reused live in step strip AND #diagnostics sheet)
   const atlasCanvas = document.createElement('canvas');
   atlasCanvas.className = 'diag-canvas diag-canvas-atlas';
-  atlasCanvas.width = 108;
+  atlasCanvas.width = 92;
   atlasCanvas.height = 92;
 
   const cutoutCanvas = document.createElement('canvas');
@@ -1234,29 +1234,6 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
   };
   window.addEventListener('resize', onWindowResize);
 
-  // Assemble DOM first so #viewport-host has real layout dimensions
-  shell.append(mobileTopbar, stage, mobileMethodBar, proofCol);
-  root.append(shell, sheets.root);
-
-  // Attach live diagnostic canvases once
-  engine.attachDiagnostics({
-    atlas: atlasCanvas,
-    cutout: cutoutCanvas,
-    waste: wasteCanvas,
-  });
-
-  // Sync initial hash mode and size WebGL canvas before initial text render
-  if (initialHash.modeOverride && engine.getState().sceneMode !== initialHash.modeOverride) {
-    engine.setSceneMode(initialHash.modeOverride);
-  }
-  engine.resize();
-  const initialLutBytes = engine.getSnapshot().lutBytes;
-  setTangramLutBytes(initialLutBytes.tangram, initialLutBytes.far);
-
-  if (activeSheet !== 'none') {
-    sheets.setOpen(activeSheet);
-  }
-
   function renderBenchmarkTable(snapshot: EngineSnapshot, report: BenchmarkReport | null): void {
     const t = getStrings(lang);
     const hasResults = Boolean(report && report.rows.length > 0);
@@ -1521,7 +1498,10 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
     );
 
     setTextIfChanged(stepAtlasTitle, t.steps.atlasTitle);
-    setTextIfChanged(stepAtlasStat, t.steps.atlasStat);
+    setTextIfChanged(
+      stepAtlasStat,
+      t.steps.atlasStat(snapshot.view.azimuthDeg, snapshot.view.elevationDeg),
+    );
 
     const activeShadedPct = getShadedPctForSingle(snapshot, state.singleMethod);
     const stepActiveTris =
@@ -1642,9 +1622,38 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
     sheets.update(snapshot, lang);
   }
 
-  // Initial synchronous render (text born before load, held rock-still for >= 2.65s)
-  const initialSnapshot = engine.getSnapshot();
-  render(initialSnapshot);
+  // Sync initial hash mode and populate ARIA/active states BEFORE mounting DOM
+  // so no 140ms selection transition fires on initial paint.
+  if (initialHash.modeOverride && engine.getState().sceneMode !== initialHash.modeOverride) {
+    engine.setSceneMode(initialHash.modeOverride);
+  }
+  shell.classList.add('is-mounting');
+  render(engine.getSnapshot());
+
+  // Assemble DOM so #viewport-host has real layout dimensions
+  shell.append(mobileTopbar, stage, mobileMethodBar, proofCol);
+  root.append(shell, sheets.root);
+
+  // Attach live diagnostic canvases once
+  engine.attachDiagnostics({
+    atlas: atlasCanvas,
+    cutout: cutoutCanvas,
+    waste: wasteCanvas,
+  });
+
+  // Size WebGL canvas and refresh live snapshot metrics (forest stats & treeFill)
+  engine.resize();
+  if (activeSheet !== 'none') {
+    sheets.setOpen(activeSheet);
+  }
+  render(engine.getSnapshot());
+
+  let mountRafId: number | null = requestAnimationFrame(() => {
+    mountRafId = null;
+    if (!disposed) {
+      shell.classList.remove('is-mounting');
+    }
+  });
 
   // Subscribe to engine snapshots: render any EngineState or benchmark change immediately;
   // keep the 2.65s initial hold and 2.6s throttle strictly for unchanged-state idle ticks.
@@ -1707,6 +1716,10 @@ export function mountApp(root: HTMLElement, engine: EngineController): () => voi
     if (pendingRafId !== null) {
       cancelAnimationFrame(pendingRafId);
       pendingRafId = null;
+    }
+    if (mountRafId !== null) {
+      cancelAnimationFrame(mountRafId);
+      mountRafId = null;
     }
     unsubscribeEngine();
     resizeObserver?.disconnect();

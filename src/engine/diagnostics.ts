@@ -13,8 +13,8 @@ export type DiagnosticCanvases = Parameters<EngineController['attachDiagnostics'
 
 const atlasOverviews = new WeakMap<TreeAsset, HTMLCanvasElement>();
 const diagnosticColors = {
-  dark: { background: '#111622', grid: '#63748a', text: '#cbd5e1', edge: '#46e5a5', marker: '#e5fff2' },
-  light: { background: '#f1f5f9', grid: '#8394a9', text: '#334155', edge: '#007252', marker: '#005b43' },
+  dark: { background: '#111622', grid: '#63748a', edge: '#46e5a5', marker: '#e5fff2' },
+  light: { background: '#f1f5f9', grid: '#8394a9', edge: '#007252', marker: '#005b43' },
 };
 
 const cross = (a: Point, b: Point, c: Point) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
@@ -110,27 +110,15 @@ const srgb = Uint8ClampedArray.from({ length: 256 }, (_, byte) => {
   return 255 * (value < 0.0031308 ? 12.92 * value : 1.055 * value ** (1 / 2.4) - 0.055);
 });
 
-const persianNumber = new Intl.NumberFormat('fa-IR', { useGrouping: false, maximumFractionDigits: 0 });
-const persianDegrees = (angle: number) => `\u2066${persianNumber.format(angle)}°\u2069`;
-
-function drawAtlas(context: CanvasRenderingContext2D, atlas: HTMLCanvasElement, view: ViewSelection, theme: ThemeId, language: LanguageId) {
+function drawAtlas(context: CanvasRenderingContext2D, atlas: HTMLCanvasElement, view: ViewSelection, theme: ThemeId) {
   const { width, height } = context.canvas;
   const colors = diagnosticColors[theme];
   context.fillStyle = colors.background;
   context.fillRect(0, 0, width, height);
-  context.direction = language === 'fa' ? 'rtl' : 'ltr';
-  context.font = language === 'fa' ? '12px Vazirmatn, system-ui, sans-serif' : '12px system-ui, sans-serif';
-  const azimuth = Math.round(view.azimuthDeg) % 360;
-  const elevation = Math.round(view.elevationDeg);
-  const azimuthLabel = language === 'fa' ? `${persianDegrees(azimuth)} افقی` : `${azimuth}° az`;
-  const elevationLabel = language === 'fa' ? `${persianDegrees(elevation)} ارتفاع` : `${elevation}° el`;
-  const label = `${azimuthLabel}${language === 'fa' ? '،' : ','} ${elevationLabel}`;
-  const wraps = context.measureText(label).width > width - 8;
-  const footerHeight = wraps ? 34 : 20;
-  const size = Math.max(0, Math.min(width - 8, height - footerHeight - 3));
+  const size = Math.max(0, Math.min(width, height) - 4);
   if (size === 0) return;
   const x = (width - size) / 2;
-  const y = (height - footerHeight - size) / 2;
+  const y = (height - size) / 2;
   const cell = size / ATLAS_GRID;
   const center = ([u, v]: Point): Point => [x + (u + 0.5) * cell, y + (ATLAS_GRID - v - 0.5) * cell];
   context.drawImage(atlas, x, y, size, size);
@@ -159,11 +147,6 @@ function drawAtlas(context: CanvasRenderingContext2D, atlas: HTMLCanvasElement, 
   context.arc(...center([view.gridU, view.gridV]), Math.max(2, cell * 0.15), 0, Math.PI * 2);
   context.fillStyle = colors.marker;
   context.fill();
-  context.textAlign = 'center';
-  context.textBaseline = 'middle';
-  context.fillStyle = colors.text;
-  if (wraps) context.fillText(azimuthLabel, width / 2, height - 23);
-  context.fillText(wraps ? elevationLabel : label, width / 2, height - 9);
 }
 
 function drawReference(
@@ -318,8 +301,8 @@ export function createDiagnostics(canvases: DiagnosticCanvases) {
   const maskContext = wasteContext ? mask.getContext('2d') : null;
   return {
     draw(asset: TreeAsset, view: ViewSelection, row: number, effective: EffectiveTangramState, tangram: Triangle[],
-      state: EngineState, position: Vector3, theme: ThemeId, language: LanguageId, msaa: boolean) {
-      if (atlasContext) drawAtlas(atlasContext, atlasOverview(asset), view, theme, language);
+      state: EngineState, position: Vector3, theme: ThemeId, _language: LanguageId, msaa: boolean) {
+      if (atlasContext) drawAtlas(atlasContext, atlasOverview(asset), view, theme);
       const eye = position.clone().divideScalar(asset.cardHalfExtent);
       const n = eye.clone().setY(Math.max(0, eye.y)).normalize();
       if (!n.lengthSq()) n.set(0, 0, 1);

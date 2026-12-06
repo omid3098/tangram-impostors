@@ -230,6 +230,13 @@ button:disabled {
   background-color: var(--bg-canvas);
 }
 
+.app-shell.is-mounting,
+.app-shell.is-mounting *,
+.app-shell.is-mounting *::before,
+.app-shell.is-mounting *::after {
+  transition: none !important;
+}
+
 .mobile-topbar,
 .mobile-stage-controls,
 .mobile-method-bar,
@@ -375,7 +382,7 @@ button:disabled {
 }
 
 .step-media-atlas {
-  width: 108px;
+  width: 92px;
 }
 
 .diag-canvas {
@@ -384,7 +391,7 @@ button:disabled {
 }
 
 .diag-canvas-atlas {
-  width: 108px;
+  width: 92px;
   height: 92px;
 }
 
@@ -1395,8 +1402,8 @@ button:disabled {
 }
 
 .diag-sheet-slot {
-  flex: 0 0 108px;
-  width: 108px;
+  flex: 0 0 92px;
+  width: 92px;
   height: 92px;
   display: flex;
   align-items: center;
@@ -1668,7 +1675,7 @@ button:disabled {
   }
 
   .sheet-dialog.is-pipeline .sheet-panel {
-    gap: 32px;
+    gap: 16px;
   }
 
   .sheet-dialog.is-pipeline .sheet-section .sheet-prose {
@@ -1714,14 +1721,14 @@ button:disabled {
   }
 
   .diag-sheet-slot {
-    flex: 0 0 100px;
-    width: 100px;
-    height: 88px;
+    flex: 0 0 84px;
+    width: 84px;
+    height: 84px;
   }
 
   .diag-canvas-atlas {
-    width: 100px;
-    height: 88px;
+    width: 84px;
+    height: 84px;
   }
 
   .diag-canvas-square {

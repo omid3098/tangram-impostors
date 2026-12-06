@@ -194,6 +194,9 @@ export function createSheets(options: {
   };
 
   const diagAtlasRow = makeDiagRow();
+  const diagAtlasStat = document.createElement('span');
+  diagAtlasStat.className = 'step-stat tabular';
+  diagAtlasRow.title.after(diagAtlasStat);
   const diagCutoutRow = makeDiagRow();
   const diagWasteRow = makeDiagRow();
 
@@ -288,7 +291,7 @@ export function createSheets(options: {
     setTextIfChanged(
       coverageLead,
       t.pipeline.coverageLead(
-        cov?.testedViews ?? 6324,
+        cov?.testedViews ?? 64,
         cov?.blendedOnly ?? false,
         tangram6Cut,
         far1Cut,
@@ -352,6 +355,15 @@ export function createSheets(options: {
     setTextIfChanged(diagWasteRow.title, t.diagnostics.waste);
 
     setTextIfChanged(diagAtlasRow.desc, t.diagnostics.atlasDesc);
+    if (snap) {
+      diagAtlasStat.hidden = false;
+      setTextIfChanged(
+        diagAtlasStat,
+        t.steps.atlasStat(snap.view.azimuthDeg, snap.view.elevationDeg),
+      );
+    } else {
+      diagAtlasStat.hidden = true;
+    }
     setTextIfChanged(
       diagCutoutRow.desc,
       t.diagnostics.cutoutDesc(

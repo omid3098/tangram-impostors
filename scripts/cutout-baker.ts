@@ -14,7 +14,7 @@ import { LEGACY_CUTOUT_CELLS, TANGRAM_TOTAL_ROWS, TANGRAM_UPPER_ROWS, TANGRAM_UP
 import { selectFineBlocks } from './cutout-reference-depth';
 import { createProceduralTree } from '../src/core/trees';
 import { referenceDepth } from './cutout-reference-depth';
-import { denseHoldout } from './cutout-holdout';
+import { denseHoldout, direction } from './cutout-holdout';
 
 type Range = [number, number];
 type Weights = [number, number, number];
@@ -1757,6 +1757,40 @@ export const lockedViews = (nearSplitR?: number) => [5, 12, 22, 34, 48, 62, 74, 
 
 export const benchmarkViews = lockedViews();
 
+export function auditPose(az: number, el: number, distance: number, nearSplitR?: number) {
+  const dir = direction(az, el).toArray();
+  return { ...selectTangramRow(dir, distance, nearSplitR), el, dir, inverse: 1 / distance };
+}
+export const coniferRegression = auditPose(118.3, 22, 2.4);
+if (coniferRegression.rowIndex !== 1770) throw Error('Conifer regression changed rows');
+
+export function triangleWitnessCounts(bytes: Uint8Array, view: ReturnType<typeof auditPose>,
+  alpha: Uint8Array, depth: Uint8Array, size: number, nearSplitR?: number) {
+  const mesh = validateTangramRowBytes(bytes, 0).row;
+  if (!mesh) throw Error('Invalid audit mesh at row ' + view.rowIndex);
+  const samples = physicalSamples(view.rowIndex, new THREE.Vector3(...view.dir), view.inverse, alpha, depth, size, nearSplitR);
+  return mesh.triangles.map(tri => {
+    const [a,b,c] = tri.map(i => mesh.vertices[i]);
+    return samples.reduce((n,w) => n + Number(orientation(a,b,w.x,w.y)>0 &&
+      orientation(b,c,w.x,w.y)>0 && orientation(c,a,w.x,w.y)>0), 0);
+  });
+}
+export function auditTriangleWitnesses(species: SpeciesId, bytes: Uint8Array, alpha: Uint8Array, depth: Uint8Array, nearSplitR?: number) {
+  const views = lockedViews(nearSplitR);
+  const audit = (view: ReturnType<typeof auditPose>, size: number) => {
+    const counts = triangleWitnessCounts(bytes.subarray(view.rowIndex*20,(view.rowIndex+1)*20),view,alpha,depth,size,nearSplitR);
+    if (counts.some(n => !n)) throw Error(species+' sky-only triangle at row '+view.rowIndex+': '+counts.join(','));
+    return counts;
+  };
+  const locked = views.map(v => audit(v,256));
+  const regression = species === 'conifer' ? audit(coniferRegression,1024) : undefined;
+  const side=auditPose(35,18,3.65,nearSplitR);
+  const samples=physicalSamples(side.rowIndex,new THREE.Vector3(...side.dir),side.inverse,alpha,depth,1024,nearSplitR);
+  const sideOpaqueMaxY=samples.reduce((m,p)=>Math.max(m,p.y),-Infinity);
+  if (!Number.isFinite(sideOpaqueMaxY)) throw Error('Empty side-view replay for '+species);
+  return { lockedViews: locked.length, minimumLockedPixels: Math.min(...locked.flat()), skyOnly:0, regression, sideOpaqueMaxY };
+}
+
 function coversSample(triangles: Point[][], x: number, y: number) {
   // Both triangles must agree on the side of a nearly collinear shared edge.
   return triangles.some(t => t.every((p, i) => orientation(p, t[(i + 1) % 3], x, y) >= 0));
@@ -1772,7 +1806,7 @@ export function replayFrozen(bytes: Uint8Array, alpha: Uint8Array, depth: Uint8A
   return samples.length;
 }
 
-export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId, nearSplitR?: number) {
+export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId, nearSplitR?: number, previous?: Uint8Array) {
   const cache = warpCache();
   const frames: ProofFrame[] = [];
   function bake(index: number) {
@@ -1786,10 +1820,35 @@ export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId, nea
     const start = performance.now(), witnessSize = 96;
     const witnesses = physicalSamples(row, dir, inverse, atlas.albedoBytes, atlas.normalDepthBytes, witnessSize);
     const fr = tangramRowView(row).frameIndices.map(i => frames[i] ??= proofFrame(atlas, i, cache));
-    const boxes = continuousSupport(row, fr, witnesses, atlas, species === 'broadleaf' ? 8 : 4, limits);
+    const boxes = continuousSupport(row, fr, witnesses, atlas, species === 'windswept' ? 4 : 8, limits);
     const fitStart = performance.now(), proofMs = fitStart - start;
-    const fit = fitAdaptive(boxes, witnesses, { speciesHint: species, minAngleDeg: 18,
-      smallerTriTolerance: species === 'broadleaf' ? (dir.y > 0.97 ? 0.015 : 0.006) : (dir.y > 0.97 ? 0.008 : 0.003) });
+    const uprightCard = !isHemiBasisTangramRow(index, nearSplitR);
+    const seedRow = previous && index*20 >= previous.length ? row : index;
+    const incumbent = previous && validateTangramRowBytes(previous,seedRow).row?.valid ?
+      previous.subarray(seedRow*20,seedRow*20+20) : undefined;
+    const options = { speciesHint: species, uprightCard, incumbent, minAngleDeg: 18,
+      smallerTriTolerance: species === 'windswept' ? (dir.y > 0.97 ? 0.008 : 0.003) : (dir.y > 0.97 ? 0.015 : 0.006) };
+    const near = row < TANGRAM_UPPER_ROWS ? row >= TANGRAM_UPPER_ROWS_PER_TIER : tangramHorizonRowSegment(row).near;
+    const [minR,maxR] = limits ?? (near ? [CUTOUT_NEAR,CUTOUT_FAR] : [CUTOUT_FAR,Infinity]);
+    const view = tangramRowView(row);
+    const directions = row < TANGRAM_UPPER_ROWS
+      ? view.vertices.map(([u,v]) => octUVToDir(u/CUTOUT_CELLS,v/CUTOUT_CELLS).lerp(dir,0.12).normalize())
+      : [dir];
+    const otherPoses = directions.flatMap(d => [0.07,0.93].map(t => {
+      const inv = t/minR + (1-t)/maxR;
+      if (selectTangramRow(d.toArray(),1/inv,nearSplitR).rowIndex!==index) throw Error('Witness outside row '+index);
+      const set=physicalSamples(row,d,inv,atlas.albedoBytes,atlas.normalDepthBytes,64);
+      if (!set.length) throw Error('Empty pose at row '+index);
+      return set;
+    }));
+    if (species === 'conifer' && index === coniferRegression.rowIndex)
+      otherPoses.push(physicalSamples(row,new THREE.Vector3(...coniferRegression.dir),coniferRegression.inverse,
+        atlas.albedoBytes,atlas.normalDepthBytes,witnessSize));
+    let fit = fitAdaptive(boxes, witnesses, options);
+    if (fit.valid && otherPoses.some(set => fit.triangles.some(face => {
+      const [a,b,c] = face.map(i => fit.vertices[i]);
+      return !set.some(w => cross(a,b,[w.x,w.y])>0 && cross(b,c,[w.x,w.y])>0 && cross(c,a,[w.x,w.y])>0);
+    }))) fit = fitAdaptive(boxes,witnesses,{...options,witnessPoses:otherPoses});
     const fitMs = performance.now() - fitStart;
     const mesh = validateTangramRowBytes(fit.bytes, 0).row;
     if (!mesh || !fit.valid || mesh.minAngleDeg < 18 || fit.emptyTriangleCount) throw Error(species + ' invalid fit at row ' + row + ' empty=' + fit.emptyTriangleCount);
@@ -1814,6 +1873,9 @@ export function continuousWorker(atlas: ContinuousAtlas, species: SpeciesId, nea
     if (species === 'broadleaf' && index === selectTangramRow(frozenDirection.toArray(), 1 / frozenInverse, nearSplitR).rowIndex) {
       frozenPixels = replayFrozen(fit.bytes, atlas.albedoBytes, atlas.normalDepthBytes);
     }
+    if (species === 'conifer' && index === coniferRegression.rowIndex &&
+        triangleWitnessCounts(fit.bytes,coniferRegression,atlas.albedoBytes,atlas.normalDepthBytes,1024).some(n=>!n))
+      throw Error('Conifer row 1770 has a sky-only triangle');
     return {
       row: index, certifiedMaxY: Math.max(...boxes.map(b => b.y1)), bytes: fit.bytes, triCount: mesh.triCount, area: mesh.nominalArea, support: fit.supportArea,
       witness: witnesses.length / witnessSize ** 2, opaque: witnesses.length, angle: mesh.minAngleDeg, guardAngle, aspect, slope,

@@ -4,26 +4,33 @@ import { mkdirSync, copyFileSync, readFileSync, writeFileSync, statSync } from '
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 const base = resolve('.agent-work/tangram-v3'), dir = join(base, 'colab-job');
-mkdirSync(dir, { recursive: true });
-const inputs = JSON.parse(readFileSync('src/core/baked-cutouts.ts', 'utf8').split('export const bakedCutouts = ')[1].replace(/ as const;\s*$/, ''));
+const stage = join(dir,'v3-all-species');
+mkdirSync(stage, { recursive: true });
+function baked(revision) {
+  const text = execFileSync('git',['show',revision+':src/core/baked-cutouts.ts'],{encoding:'utf8',windowsHide:true,maxBuffer:8<<20});
+  return JSON.parse(text.split('export const bakedCutouts = ')[1].replace(/ as const;\s*$/,''));
+}
+const previous = baked('HEAD'), calibrated = baked('aa9ec68');
 const capture = JSON.parse(readFileSync(join(base, 'tmp-gpu-opt/calibrated-locked.json')));
 assert.match(capture.rendererLabel, /Radeon.*Direct3D11/);
 assert.equal(capture.samples, 4);
-const reference = capture.results.find(r => r.species === 'broadleaf');
-assert.equal(reference.views.candidate.length, 64);
-assert(!inputs.broadleaf.nearSplitR, 'Build this projection bundle against the recorded two-tier Broadleaf');
-writeFileSync(join(dir, 'broadleaf-input.json'), JSON.stringify({ previous: inputs.broadleaf, reference }));
-const files = ['broadleaf-input.json'];
-for (const channel of ['alpha', 'depth']) {
-  const name = 'broadleaf-' + channel + '.gz';
-  files.push(name); copyFileSync(join(base, 'tmp-s5', name), join(dir, name));
+const files = ['bake-colab.mjs','apply-broadleaf-result.mjs'];
+copyFileSync('scripts/apply-broadleaf-result.mjs',join(stage,'apply-broadleaf-result.mjs'));
+for (const species of ['broadleaf','conifer','windswept']) {
+  const reference = capture.results.find(r=>r.species === species);
+  assert.equal(reference.views.candidate.length,64);
+  const input = species+'-input.json';
+  files.push(input);
+  writeFileSync(join(stage,input),JSON.stringify({previous:previous[species],
+    calibration:{tangramV3Base64:calibrated[species].tangramV3Base64},reference}));
+  for (const channel of ['alpha','depth']) {
+    const name = species+'-'+channel+'.gz';
+    files.push(name);
+    copyFileSync(join(base,'tmp-s5',name),join(stage,name));
+  }
 }
-for (const name of ['bake-broadleaf-colab.mjs', 'holdout-broadleaf-colab.mjs']) {
-  await build({ entryPoints: ['scripts/' + name], bundle: true, platform: 'node', target: 'node20', format: 'esm',
-    minify: true, legalComments: 'inline', outfile: join(dir, name) });
-  files.push(name);
-}
-copyFileSync('scripts/apply-broadleaf-result.mjs', join(dir, 'apply-broadleaf-result.mjs'));
-execFileSync('tar', ['-czf', 'broadleaf-job.tar.gz', ...files], { cwd: dir, windowsHide: true });
-copyFileSync(join(dir, 'broadleaf-job.tar.gz'), join(dir, 'broadleaf-bake.tar.gz'));
-console.log(JSON.stringify({ bundle: join(dir, 'broadleaf-job.tar.gz'), bytes: statSync(join(dir, 'broadleaf-job.tar.gz')).size }));
+await build({entryPoints:['scripts/bake-broadleaf-colab.mjs'],bundle:true,platform:'node',target:'node20',
+  format:'esm',minify:true,legalComments:'inline',outfile:join(stage,'bake-colab.mjs')});
+const bundle = join(dir,'v3-all-species-job.tar.gz');
+execFileSync('tar',['-czf',bundle,...files],{cwd:stage,windowsHide:true});
+console.log(JSON.stringify({bundle,bytes:statSync(bundle).size}));
