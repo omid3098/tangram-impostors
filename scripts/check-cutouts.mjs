@@ -12,6 +12,7 @@ import { build } from 'esbuild';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 export const species = ['broadleaf', 'conifer', 'windswept'];
 export const radeonD3D11 = /Radeon.*Direct3D11/i;
+export const calibrationRef = 'aa9ec68925c59488536163b90e0bc95b60a8a775';
 const work = join(root, '.agent-work', 'tangram-v3');
 const dist = join(root, 'dist', 'index.html');
 export const baselineHtml = join(work, 'baseline-v2-cfab589.html');
@@ -193,9 +194,18 @@ function verifyHorizon(report) {
 
 const htmlScript = source => '<script>' + source.replace(/<\/script/gi, '<\\/script') + '</script>';
 
-export async function auditPages(temp, baseline) {
+export function sourceAt(revision, file) {
+  return execFileSync('git', ['show', '--end-of-options', `${revision}:${file}`],
+    { cwd: root, encoding: 'utf8', windowsHide: true, maxBuffer: 8 << 20 });
+}
+
+export async function auditPages(temp, baseline, calibration = false) {
+  const plugins = calibration ? [{ name: 'locked-calibration', setup(builder) {
+    const contents = sourceAt(calibrationRef, 'src/core/baked-cutouts.ts');
+    builder.onLoad({ filter: /baked-cutouts\.ts$/ }, () => ({ contents, loader: 'ts' }));
+  } }] : [];
   const bundle = await build({ entryPoints: [join(root, 'scripts', 'forest-msaa-page.ts')],
-    bundle: true, minify: true, format: 'iife', write: false });
+    bundle: true, minify: true, format: 'iife', write: false, plugins });
   const script = htmlScript(bundle.outputFiles[0].text);
   const candidate = join(temp, 'forest-v3.html');
   await writeFile(candidate, '<!doctype html><meta charset=utf-8>' + script);
@@ -574,8 +584,8 @@ export async function captureWireframePairs(baseline, outDir) {
 async function main() {
   const [mode = 'forest', arg, ...flags] = process.argv.slice(2);
   const controls = ['coarse-alpha', 'coarse-depth', 'fine-alpha', 'fine-depth'];
-  const usage = 'Usage: node scripts/check-cutouts.mjs [holdout|witnesses|forest|horizon|locked|standalone|missing-api|rejected-certificate|race|triangles|capture]';
-  assert(['holdout', 'witnesses', 'forest', 'horizon', 'locked', 'standalone', 'missing-api', 'rejected-certificate', 'race', 'triangles', 'capture'].includes(mode), usage);
+  const usage = 'Usage: node scripts/check-cutouts.mjs [holdout|witnesses|forest|horizon|locked|locked-calibration|standalone|missing-api|rejected-certificate|race|triangles|capture]';
+  assert(['holdout', 'witnesses', 'forest', 'horizon', 'locked', 'locked-calibration', 'standalone', 'missing-api', 'rejected-certificate', 'race', 'triangles', 'capture'].includes(mode), usage);
   const options = [arg, ...flags].filter(Boolean);
   const injectClip = options.includes('--inject-clip');
   const temp = await makeTemp(mode);
@@ -611,16 +621,26 @@ async function main() {
     console.log(JSON.stringify({ file, ...sizes, errors: [] }));
     return;
   }
-  if (mode === 'locked') {
-    const pages = await auditPages(temp, arg ? resolve(arg) : baselineHtml);
+  if (mode === 'locked' || mode === 'locked-calibration') {
+    const calibration = mode === 'locked-calibration';
+    if (calibration) assert(arg && flags.length === 1,
+      'Usage: node scripts/check-cutouts.mjs locked-calibration <v2-baseline.html> <calibration.json>');
+    const pages = await auditPages(temp, arg ? resolve(arg) : baselineHtml, calibration);
     const report = await withChrome(temp, async ({ navigate, run }) => {
       await navigate(pages.baseline);
       const before = await run('window.lockedViewCheck()', 600_000);
       await navigate(pages.candidate);
       return compareLocked(before, await run('window.lockedViewCheck()', 600_000));
     });
-    console.log(JSON.stringify(report, null, 2));
-    if (report.failures.length) process.exitCode = 1;
+    if (calibration) {
+      const out = resolve(flags[0]);
+      await mkdir(dirname(out), { recursive: true });
+      await writeFile(out, JSON.stringify({ ...report, calibrationRef }, null, 2));
+      console.log('Saved locked Radeon calibration to ' + out);
+    } else {
+      console.log(JSON.stringify(report, null, 2));
+      if (report.failures.length) process.exitCode = 1;
+    }
     return;
   }
   if (mode === 'forest' || mode === 'horizon') {

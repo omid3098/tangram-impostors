@@ -7,13 +7,14 @@ import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { gzipSync, gunzipSync } from 'node:zlib';
+import { parseArgs } from 'node:util';
 import { radeonD3D11, species as allSpecies, withChrome } from './check-cutouts.mjs';
 
 const work = resolve(process.env.CUTOUT_BAKE_WORK ?? '.agent-work/tangram-v3/tmp-s5');
 const captureDir = resolve(process.env.CUTOUT_CAPTURE_DIR ?? work);
 const workers = Math.max(1, Math.min(13, availableParallelism()));
 
-async function captureAtlases(selected = allSpecies) {
+async function captureAtlases(selected = allSpecies, out = work) {
   const localGameCheck = process.env.USERPROFILE && join(process.env.USERPROFILE, '.agents', 'tools', 'gaming.py');
   if (localGameCheck && await access(localGameCheck).then(() => true, () => false)) {
     execFileSync('python', [localGameCheck, 'check'], { windowsHide: true, stdio: 'inherit' });
@@ -38,7 +39,8 @@ async function captureAtlases(selected = allSpecies) {
     };`, resolveDir: process.cwd()
     }, bundle: true, minify: true, write: false
   });
-  await withChrome(await mkdtemp(join(work, 'radeon-')), async ({ run }) => {
+  await mkdir(out, { recursive: true });
+  await withChrome(await mkdtemp(join(out, 'radeon-')), async ({ run }) => {
     await run(page.outputFiles[0].text);
     const renderer = await run('rendererLabel');
     assert.match(renderer, radeonD3D11);
@@ -50,18 +52,18 @@ async function captureAtlases(selected = allSpecies) {
           const result = await run(`chunk(${index},${offset},1048576)`);
           Buffer.from(result, 'base64').copy(channel, offset);
         }
-        await writeFile(join(work, species + '-' + name + '.gz'), gzipSync(channel));
+        await writeFile(join(out, species + '-' + name + '.gz'), gzipSync(channel));
       }
       console.log(species, renderer, length, 'bytes/channel');
     }
-    await writeFile(join(work, 'renderer.json'), JSON.stringify({ renderer }));
+    await writeFile(join(out, 'renderer.json'), JSON.stringify({ renderer }));
   });
 }
 
-if (isMainThread) {
-  await mkdir(work, { recursive: true });
-  if (process.argv[2] === '--capture') await captureAtlases();
-}
+if (isMainThread && process.argv[2] === '--capture') {
+  const { values } = parseArgs({ args: process.argv.slice(3), options: { 'captures-dir': { type: 'string' } } });
+  await captureAtlases(allSpecies, resolve(values['captures-dir'] ?? captureDir));
+} else if (isMainThread) await mkdir(work, { recursive: true });
 
 async function bundleBaker() {
   const bundle = await build({ entryPoints: ['scripts/cutout-baker.ts'], bundle: true, format: 'esm', platform: 'node', write: false });

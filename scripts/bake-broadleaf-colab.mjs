@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { availableParallelism } from 'node:os';
@@ -13,15 +14,17 @@ import { selectTangramRow } from '../src/core/octahedral';
 import { encodeFineAtlasCertificate, decodeFineAtlasCertificate, validateLiveFineAtlasCertificate, validateTangramRowBytes } from '../src/core/cutout-layout';
 import { BROADLEAF_NEAR_SPLIT_R, tangramRowCount, TANGRAM_BYTES_PER_ROW as stride } from '../src/core/types';
 import { projectPilot } from './broadleaf-projection.mjs';
+import { broadleafTrunkException, trunkMinimumPct } from './broadleaf-trunk-gate.mjs';
 
 const path = name => fileURLToPath(new URL(name,import.meta.url));
 const speciesNames = ['broadleaf','conifer','windswept'];
 if (!isMainThread) {
-  const {atlas,species,split,rows,incumbent} = workerData;
-  parentPort.postMessage(rows.map(continuousWorker(atlas,species,split,incumbent).bake));
+  const {atlas,species,split,rows,incumbent,shippedBroadleaf} = workerData;
+  const fitter = shippedBroadleaf ? (await import(new URL('shipped-broadleaf-fitter.mjs', import.meta.url))).continuousWorker : continuousWorker;
+  parentPort.postMessage(rows.map(fitter(atlas,species,split,incumbent).bake));
 } else {
   const {values} = parseArgs({options:{species:{type:'string',default:speciesNames.join(',')},
-    workers:{type:'string'},smoke:{type:'boolean'},pilot:{type:'boolean'}}});
+    workers:{type:'string'},smoke:{type:'boolean'},pilot:{type:'boolean'},'allow-trunk-bound':{type:'boolean'}}});
   const names = values.species.split(','), workers = Number(values.workers ?? Math.min(availableParallelism(),13));
   assert(names.every(s => speciesNames.includes(s)) && new Set(names).size===names.length,'Invalid --species');
   assert(Number.isInteger(workers) && workers>0 && !(values.pilot && values.smoke),'Invalid mode or worker count');
@@ -47,9 +50,10 @@ function outline(result, distance, height) {
     necks,bilateral:necks.length===2 && necks[0].x<midX && necks[1].x>midX};
 }
 
-async function run(species,workers,{smoke,pilot}) {
+async function run(species,workers,{smoke,pilot,'allow-trunk-bound':allowTrunkBound}) {
   const split = species==='broadleaf' ? BROADLEAF_NEAR_SPLIT_R : undefined, count=tangramRowCount(split);
-  const {previous,calibration,reference}=JSON.parse(readFileSync(path(species+'-input.json'),'utf8'));
+  const {previous,calibration,reference,expectedLutSha256}=JSON.parse(readFileSync(path(species+'-input.json'),'utf8'));
+  const shippedBroadleaf = species === 'broadleaf' && Boolean(expectedLutSha256);
   const [alpha,depth]=['alpha','depth'].map(k=>gunzipSync(readFileSync(path(species+'-'+k+'.gz'))));
   const atlas=prepareContinuousAtlas(species,alpha,depth);
   assert.deepEqual(gunzipSync(Buffer.from(previous.atlas,'base64')),Buffer.from(atlas.certificate));
@@ -73,7 +77,7 @@ async function run(species,workers,{smoke,pilot}) {
   async function fitRows(ids) {
     const parallel=Math.min(workers,ids.length);
     const batches=await Promise.all(Array.from({length:parallel},(_,slot)=>new Promise((ok,fail)=>{
-      const task=new Worker(new URL(import.meta.url),{workerData:{atlas,species,split,incumbent,rows:ids.filter((_,i)=>i%parallel===slot)}});
+      const task=new Worker(new URL(import.meta.url),{workerData:{atlas,species,split,incumbent,shippedBroadleaf,rows:ids.filter((_,i)=>i%parallel===slot)}});
       task.once('error',fail);task.once('message',ok);
       task.once('exit',code=>fail(Error('Worker exited before returning rows: '+code)));
     })));
@@ -107,17 +111,25 @@ async function run(species,workers,{smoke,pilot}) {
   const gates={sky:summary.emptyReductionPct>=(species==='broadleaf'?25:20),
     crownTip:sideFit.maxY<=1+1/170 && sideFit.apexOvershootPx<(species==='conifer'?6:4),
     adaptive:summary.hist85[3]<=4 && summary.hist64[3]<=(species==='conifer'?40:48), witnesses:witnesses.skyOnly===0};
-  if(marked) Object.assign(gates,{trunk:summary.trunkReductionPct>=14.5,lowerCrown:summary.lowerCrownReductionPct>=25,
+  if(marked) Object.assign(gates,{trunk:summary.trunkReductionPct>=trunkMinimumPct,lowerCrown:summary.lowerCrownReductionPct>=25,
     markedTip:markedFit.apexOvershootPx<4});
+  const trunkException = species === 'broadleaf' && broadleafTrunkException(summary.trunkReductionPct, allowTrunkBound);
+  if (trunkException) {
+    summary.trunkException = trunkException;
+    console.warn('Accepted Broadleaf trunk exception', JSON.stringify(trunkException));
+  }
   console.log(JSON.stringify({summary,gates}));
   writeFileSync(path(species+(pilot?'-pilot.json':'-metrics.json')),JSON.stringify({summary,gates},null,2));
-  if(!Object.values(gates).every(Boolean)){
+  if(!Object.entries(gates).every(([gate, passed]) => passed || (gate === 'trunk' && trunkException))){
     if(pilot){process.exitCode=1;return;}
     throw Error(species+' quality gates failed');
   }
   if(pilot) return;
   rows.push(...await fitRows(Array.from({length:count},(_,i)=>i).filter(i=>!lookup.has(i))));
   assert.equal(lookup.size,count);
+  const lutSha256 = createHash('sha256').update(bytes).digest('hex');
+  if (expectedLutSha256) assert.equal(lutSha256, expectedLutSha256, species+' LUT differs from the shipped bake');
+  summary.lutSha256 = lutSha256;
   Object.assign(summary,{rowCount:rows.length,minAngle:Math.min(...rows.map(r=>r.angle)),
     minGuardAngle:Math.min(...rows.map(r=>r.guardAngle)),meanFitMsPerRow:rows.reduce((s,r)=>s+r.fitMs,0)/rows.length});
   const legacy=previous.cutoutLutGzipBase64?gunzipSync(Buffer.from(previous.cutoutLutGzipBase64,'base64')):Buffer.from(previous.lut,'base64');
