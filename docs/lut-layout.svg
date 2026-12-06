@@ -1,29 +1,42 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 488 268" role="img" aria-labelledby="title desc">
-  <title id="title">Tangram 6+1 · one compact lookup row</title>
-  <desc id="desc">Read the four Tangram texels first, then the two Far1 texels. Each cell holds four bytes. A zero in either highlighted flag makes that method use a card.</desc>
-  <rect width="488" height="268" rx="8" fill="#161618"/>
-  <g fill="#232328" stroke="#515159">
-    <path d="M12 46h464v76H12z M128 46v76m116-76v76m116-76v76"/>
-    <path d="M12 181h464v72H12z M244 181v72"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 292" width="540" height="292" role="img" aria-labelledby="title desc">
+  <title id="title">Tangram 6+1 v3 · lookup-table row layout</title>
+  <desc id="desc">Each Tangram v3 row packs up to eight vertices into four 4-byte words plus a fifth 32-bit ear-tree word (20 bytes total; 0xFFFFFFFF falls back to a card). Each Far1 row packs three triangle vertices and a validity flag into 8 bytes (z = 0 falls back to a card). On GPU upload, each Tangram row unpacks to six RGBA16UI texels (v0, v1, v2, mask | count) for one fetch per triangle.</desc>
+  <rect width="540" height="292" rx="8" fill="#161618"/>
+  <g fill="#232328" stroke="#515159" stroke-width="1">
+    <path d="M12 44h516v76H12z M115.2 44v76M218.4 44v76M321.6 44v76M424.8 44v76"/>
+    <path d="M12 170h516v72H12z M270 170v72"/>
   </g>
-  <g font-family="system-ui,sans-serif" fill="#d2d2d2">
-    <g font-size="21" font-weight="600">
-      <text x="12" y="32">Tangram 6 · 16 B</text>
-      <text x="12" y="166">Far1 · 8 B</text>
+  <g font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" fill="#e2e8f0">
+    <g font-size="20" font-weight="600">
+      <text x="12" y="32">Tangram v3 · 20 B</text>
+      <text x="12" y="158">Far1 · 8 B</text>
     </g>
-    <g text-anchor="end" fill="#6cb4ee" font-size="18">
-      <text x="475" y="32">y₃ = 0: card</text>
-      <text x="475" y="166">z = 0: card</text>
+    <g text-anchor="end" fill="#2dd4bf" font-size="16">
+      <text x="528" y="32">0xFFFFFFFF: card</text>
+      <text x="528" y="158">z = 0: card</text>
     </g>
-    <g text-anchor="middle" fill="#bcbcc2" font-size="18">
-      <text x="70" y="74">0 · Heights</text><text x="186" y="74">1 · Band A</text>
-      <text x="302" y="74">2 · Band B</text><text x="418" y="74">3 · Band C</text>
-      <text x="128" y="208">4 · A, B</text><text x="360" y="208">5 · C, flag</text>
+    <g text-anchor="middle" fill="#bcbcc2" font-size="15">
+      <text x="63.6" y="72">0 · V₀, V₁</text>
+      <text x="166.8" y="72">1 · V₂, V₃</text>
+      <text x="270" y="72">2 · V₄, V₅</text>
+      <text x="373.2" y="72">3 · V₆, V₇</text>
+      <text x="476.4" y="72">4 · Ear tree</text>
     </g>
-    <g text-anchor="middle" font-size="22">
-      <text x="70" y="104">y₀ y₁ y₂ <tspan fill="#6cb4ee">y₃</tspan></text>
-      <text x="186" y="104">l₀ r₀ l₁ r₁</text><text x="302" y="104">l₀ r₀ l₁ r₁</text><text x="418" y="104">l₀ r₀ l₁ r₁</text>
-      <text x="128" y="239">aₓ aᵧ bₓ bᵧ</text><text x="360" y="239">cₓ cᵧ <tspan fill="#6cb4ee">z</tspan> 0</text>
+    <g text-anchor="middle" font-size="17">
+      <text x="63.6" y="102">x₀ y₀ x₁ y₁</text>
+      <text x="166.8" y="102">x₂ y₂ x₃ y₃</text>
+      <text x="270" y="102">x₄ y₄ x₅ y₅</text>
+      <text x="373.2" y="102">x₆ y₆ x₇ y₇</text>
+      <text x="476.4" y="102"><tspan fill="#2dd4bf">n</tspan> e₁…e₅</text>
     </g>
+    <g text-anchor="middle" fill="#bcbcc2" font-size="16">
+      <text x="141" y="197">0 · A, B</text>
+      <text x="399" y="197">1 · C, flag</text>
+    </g>
+    <g text-anchor="middle" font-size="19">
+      <text x="141" y="226">aₓ aᵧ bₓ bᵧ</text>
+      <text x="399" y="226">cₓ cᵧ <tspan fill="#2dd4bf">z</tspan> 0</text>
+    </g>
+    <text x="12" y="272" font-size="13.5" fill="#94a3b8">GPU upload: unpacks to 6 × RGBA16UI / row (v₀, v₁, v₂, mask | count) · 1 fetch / tri</text>
   </g>
 </svg>

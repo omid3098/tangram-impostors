@@ -27,8 +27,17 @@ async function captureAtlases(selected, out, baker) {
     if (savedBaker !== baker && (saved !== undefined || hasChannels)) {
       throw Error(`Capture directory ${out} contains a different or unidentified baker. Use a different capture directory.`);
     }
-    await writeFile(path, JSON.stringify({ baker, inProgress: true }));
-    const renderer = await (baker === cpuBaker ? captureCpuAtlases : captureRadeonAtlases)(selected, out);
+    let firstChannel = true;
+    const writeChannel = async (name, bytes) => {
+      if (firstChannel) {
+        await writeFile(path, JSON.stringify({ baker, inProgress: true }));
+        firstChannel = false;
+      }
+      await writeFile(join(out, name), bytes);
+    };
+    const renderer = baker === cpuBaker
+      ? await captureCpuAtlases(selected, writeChannel)
+      : await captureRadeonAtlases(selected, out, writeChannel);
     await writeFile(pending, JSON.stringify({ baker, renderer }));
     await rename(pending, path);
   } catch (error) {
@@ -37,7 +46,7 @@ async function captureAtlases(selected, out, baker) {
   }
 }
 
-async function captureCpuAtlases(selected, out) {
+async function captureCpuAtlases(selected, writeChannel) {
   const { outputFiles } = await build({
     entryPoints: ['src/core/octahedral.ts'],
     platform: 'node', format: 'esm', bundle: true, minify: true, write: false,
@@ -45,13 +54,13 @@ async function captureCpuAtlases(selected, out) {
   const { bakeOctahedralAtlases } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
   for (const species of selected) {
     const { albedoBytes, normalDepthBytes } = bakeOctahedralAtlases(undefined, species);
-    await writeFile(join(out, species + '-alpha.gz'), gzipSync(albedoBytes));
-    await writeFile(join(out, species + '-depth.gz'), gzipSync(normalDepthBytes));
+    await writeChannel(species + '-alpha.gz', gzipSync(albedoBytes));
+    await writeChannel(species + '-depth.gz', gzipSync(normalDepthBytes));
     console.log(species, cpuBaker, albedoBytes.length, 'bytes/channel');
   }
 }
 
-async function captureRadeonAtlases(selected, out) {
+async function captureRadeonAtlases(selected, out, writeChannel) {
   // Replay the WebGL2 bake used for the shipped certificates, with a renderer dedicated to capture.
   const { outputFiles } = await build({
     stdin: { resolveDir: process.cwd(), contents: `
@@ -159,7 +168,7 @@ async function captureRadeonAtlases(selected, out) {
           const result = await run(`chunk(${index},${offset},${chunkSize})`);
           Buffer.from(result, 'base64').copy(channel, offset);
         }
-        await writeFile(join(out, species + '-' + name + '.gz'), gzipSync(channel));
+        await writeChannel(species + '-' + name + '.gz', gzipSync(channel));
       }
       console.log(species, renderer, length, 'bytes/channel');
     }

@@ -1,10 +1,12 @@
 # Tangram 6+1 Tree Impostors
 
-**Tangram 6+1** cuts empty transparent overdraw on octahedral tree impostors with 1 to 3 stacked trapezoids (2 to 6 triangles per tree) and **Far1**, a 1-triangle level of detail for trees under 18 pixels tall on screen.
+**Tangram 6+1 v3** cuts empty transparent overdraw on octahedral tree impostors with fitted polygons of 3 to 6 triangles. Each view uses 5 to 8 free vertices, with no triangle angle below 18°. The renderer falls back to a safe 2-triangle card when the fit is uncertified or the camera gets too close. **Far1** is a 1-triangle level of detail for trees under 18 pixels tall on screen.
 
-**[Try the live WebGL2 demo](https://www.omid-saadat.com/demos/tangram-impostors/?lang=en&theme=dark)** · **[Read the interactive write-up and engine recipe](https://www.omid-saadat.com/writing/tangram-impostors/)** ([فارسی](https://www.omid-saadat.com/writing/tangram-impostors-fa/))
+**[Try the live WebGL2 demo (v1)](https://www.omid-saadat.com/demos/tangram-impostors/?lang=en&theme=dark)** · **[Read the interactive write-up and engine recipe (v1)](https://www.omid-saadat.com/writing/tangram-impostors/)** ([فارسی (v1)](https://www.omid-saadat.com/writing/tangram-impostors-fa/))
 
-![Tangram cutout fitted around a tree silhouette in the WebGL2 demo](docs/cover.jpg)
+![A cyan wireframe of six fitted triangles around a Broadleaf tree](docs/cover.jpg)
+
+*Broadleaf in the v3 demo, with six fitted triangles.*
 
 ## Quickstart
 
@@ -27,28 +29,30 @@ To rebake one species:
 npm run bake:cutouts -- broadleaf
 ```
 
-This checks silhouette containment on all 896 lookup-table rows and tests coverage at held-out camera poses. The command prints the path to the generated `baked-broadleaf.ts`. Copy its `broadleaf` entry into [the baked data](src/core/baked-cutouts.ts) and rebuild to use the new cutouts.
+This captures deterministic CPU atlases if they are missing from the default capture directory, certifies 4,928 Broadleaf Tangram rows, and audits 65 fixed Broadleaf views. Conifer and Windswept each have 3,360 rows and 64 audited views. The default output is `.agent-work/tangram-v3/tmp-s5/baked-broadleaf.ts`. Copy its `broadleaf` entry into [the baked data](src/core/baked-cutouts.ts) and rebuild. Omitting the species rewrites `src/core/baked-cutouts.ts` for all three trees.
+
+After changing a tree mesh, clear the saved captures or capture into a fresh directory with `npm run bake:cutouts -- --cpu-capture --captures-dir <dir>`, then set `CUTOUT_CAPTURE_DIR` to that directory for the rebake. Use `--capture` in place of `--cpu-capture` to capture explicit Radeon D3D11 GPU atlases. Run dense holdout and cross-GPU verification separately with [check-cutouts.mjs](scripts/check-cutouts.mjs).
 
 ## What the demo shows
 
-Compare cutout shapes across broadleaf, conifer, and windswept trees. Each cutout follows the silhouette for the current view.
+The v3 comparison shows 3- to 6-triangle polygons across Broadleaf, Conifer, and Windswept. Each polygon fits the silhouette for the current viewing angle and distance.
 
-![Broadleaf, conifer, and windswept trees in the demo](docs/species-strip.jpg)
+![Broadleaf, Conifer, and Windswept side by side with cyan cutout wireframes](docs/species-strip.jpg)
 
-The forest view shows the 18-pixel split between Tangram and Far1. Use it to compare the cost of each approach on your GPU.
+The forest view shows the 18-pixel split between the fitted Tangram polygons and the one-triangle Far1. Use it to compare their rendering cost on your GPU.
 
-![Forest view with color-coded Tangram and Far1 regions](docs/forest-lod.jpg)
+![Forest from above with larger Tangram trees nearby and distant Far1 trees](docs/forest-lod.jpg)
 
-The shader reads the packed cutout coordinates for the current viewing angle and distance from a lookup table (LUT).
+Each packed Tangram v3 row uses 20 B. At runtime, upload expands each row to six `RGBA16UI` texels so the shader can read the vertices and edge flags in one fetch per triangle. Each Far1 row uses 8 B, with 896 rows per species in the comparison table.
 
-![Layout of the packed Tangram and Far1 lookup-table row](docs/lut-layout.svg)
+![Tangram v3 lookup layout with 20 packed bytes per row, six GPU texels, and an 8-byte Far1 row](docs/lut-layout.svg)
 
 ## Repository map
 
-- **Rendering**. [shaders.ts](src/engine/shaders.ts) selects cutout geometry and samples the impostor textures. [octahedral.ts](src/core/octahedral.ts) generates the view atlases and maps viewing directions to rows.
-- **Cutout data**. [cutouts.ts](src/core/cutouts.ts) loads the baked rows and validates them against the atlas. [cutout-layout.ts](src/core/cutout-layout.ts) defines the byte layout. [baked-cutouts.ts](src/core/baked-cutouts.ts) contains the data for the three demo trees.
-- **Offline bake**. [cutout-baker.ts](scripts/cutout-baker.ts) fits the polygons and verifies containment. [cutout-holdout.ts](scripts/cutout-holdout.ts) checks for clipped pixels at held-out poses.
-- **Tree input**. [trees.ts](src/core/trees.ts) generates the demo meshes. To use your own tree, replace the `broadleaf` case in `createProceduralTree` with a centered, non-indexed triangle mesh with vertex normals and colors. Clear the old `broadleaf` depth overrides in [cutout-reference-depth.ts](scripts/cutout-reference-depth.ts), then rebake. For alpha-masked leaves, supply atlases baked with the alpha cutoff applied to both color and normal-depth.
+- **Rendering**. [shaders.ts](src/engine/shaders.ts) selects cutout geometry and samples the impostor textures. [octahedral.ts](src/core/octahedral.ts) builds the view atlases and maps viewing directions to rows. [atlas-raster.ts](src/core/atlas-raster.ts) rasterizes the 64-view atlas deterministically on the CPU, giving every GPU the same input.
+- **Cutout data**. [cutouts.ts](src/core/cutouts.ts) decodes rows and validates coarse and fine certificates against the live atlas. [cutout-layout.ts](src/core/cutout-layout.ts) defines the 20 B row, validates the ear tree, and derives edge guard masks. [baked-cutouts.ts](src/core/baked-cutouts.ts) holds 4,928 Broadleaf rows and 3,360 rows each for Conifer and Windswept, plus certificates and an 896-row comparison table for Far1, Strips, and Star per species.
+- **Offline bake and checks**. [bake-cutouts.mjs](scripts/bake-cutouts.mjs) captures the inputs and runs the bake. [cutout-baker.ts](scripts/cutout-baker.ts) certifies the cutouts fitted by [adaptive-fit.ts](scripts/adaptive-fit.ts). [cutout-holdout.ts](scripts/cutout-holdout.ts) checks for clipped pixels at held-out camera poses, and [check-cutouts.mjs](scripts/check-cutouts.mjs) runs the holdout and cross-GPU checks.
+- **Tree input**. To use your own tree, replace the `broadleaf` case in `createProceduralTree` in [trees.ts](src/core/trees.ts) with a centered, non-indexed triangle mesh with vertex normals and colors. Set the old `broadleaf` depth overrides to `[]` in [cutout-reference-depth.ts](scripts/cutout-reference-depth.ts). Use a fresh `--captures-dir` and rebake as above. For alpha-masked foliage, apply the exact same alpha cutoff when baking the color and normal-depth atlases, and validate the certificates against the runtime atlas.
 
 ## Credits and license
 
