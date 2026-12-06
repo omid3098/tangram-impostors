@@ -30,10 +30,10 @@ export async function withChrome(temp, runTask, driver = 'radeon') {
       execFileSync('python', [gameCheck, 'check'], { windowsHide: true });
     } catch (error) {
       if (error.status !== 3) throw error;
-      console.error('DEFERRED: League running');
-      process.exit(3);
+      throw Object.assign(Error('DEFERRED: League running'), { exitCode: 3 });
     }
   }
+  if (typeof temp === 'function') temp = await temp();
   const graphics = driver === 'swiftshader'
     ? ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']
     : ['--use-angle=d3d11'];
@@ -851,8 +851,14 @@ async function main() {
   });
 }
 
+export function exitIfGamingDeferred(error) {
+  if (error?.exitCode !== 3) throw error;
+  console.error(error.message);
+  process.exitCode = 3;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  await main();
+  await main().catch(exitIfGamingDeferred);
 }
 
 export { parseActiveTriangles, tamperAtlas, tamperPlan, cpuApi, fineAlphaFixture };

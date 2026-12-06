@@ -43,7 +43,7 @@ The forest view shows the 18-pixel split between the fitted Tangram polygons and
 
 ![Forest from above with larger Tangram trees nearby and distant Far1 trees](docs/forest-lod.jpg)
 
-Each packed Tangram v3 row uses 20 B. At runtime, upload expands each row to six `RGBA16UI` texels so the shader can read the vertices and edge flags in one fetch per triangle. Each Far1 row uses 8 B, with 896 rows per species in the comparison table.
+Each packed Tangram v3 row uses 20 B. At runtime, upload expands each row to six `RGBA16UI` texels so the shader can read the vertices and edge flags from one texel per triangle. Each Far1 row uses 8 B, with 896 rows per species in the comparison table.
 
 ![Tangram v3 lookup layout with 20 packed bytes per row, six GPU texels, and an 8-byte Far1 row](docs/lut-layout.svg)
 

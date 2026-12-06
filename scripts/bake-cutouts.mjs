@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { readFile, writeFile, mkdir, mkdtemp, rename, access, readdir, unlink } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, mkdtemp, rename, readdir, unlink } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { parseArgs } from 'node:util';
-import { radeonD3D11, species as allSpecies, withChrome } from './check-cutouts.mjs';
+import { exitIfGamingDeferred, radeonD3D11, species as allSpecies, withChrome } from './check-cutouts.mjs';
 
 const work = resolve(process.env.CUTOUT_BAKE_WORK ?? '.agent-work/tangram-v3/tmp-s5');
 const captureDir = resolve(process.env.CUTOUT_CAPTURE_DIR ?? work);
@@ -16,34 +16,87 @@ const workers = Math.max(1, Math.min(13, availableParallelism()));
 const cpuBaker = 'deterministic-cpu';
 const radeonBaker = 'radeon-d3d11';
 
-async function captureAtlases(selected, out, baker) {
-  await mkdir(out, { recursive: true });
-  const path = join(out, 'renderer.json'), pending = path + '.pending';
+async function withCaptureLock(out, task) {
+  const pending = join(out, 'renderer.json.pending');
   await writeFile(pending, '', { flag: 'wx' });
   try {
-    const saved = await readFile(path, 'utf8').then(JSON.parse, error => { if (error.code !== 'ENOENT') throw error; });
-    const savedBaker = saved?.baker ?? (radeonD3D11.test(saved?.renderer) ? radeonBaker : undefined);
-    const hasChannels = (await readdir(out)).some(name => /-(alpha|depth)\.gz$/i.test(name));
-    if (savedBaker !== baker && (saved !== undefined || hasChannels)) {
-      throw Error(`Capture directory ${out} contains a different or unidentified baker. Use a different capture directory.`);
-    }
-    let firstChannel = true;
-    const writeChannel = async (name, bytes) => {
-      if (firstChannel) {
-        await writeFile(path, JSON.stringify({ baker, inProgress: true }));
-        firstChannel = false;
-      }
-      await writeFile(join(out, name), bytes);
-    };
-    const renderer = baker === cpuBaker
-      ? await captureCpuAtlases(selected, writeChannel)
-      : await captureRadeonAtlases(selected, out, writeChannel);
-    await writeFile(pending, JSON.stringify({ baker, renderer }));
-    await rename(pending, path);
-  } catch (error) {
+    return await task();
+  } finally {
     await unlink(pending);
-    throw error;
   }
+}
+
+function readCaptureMetadata(out) {
+  return readFile(join(out, 'renderer.json'), 'utf8').then(JSON.parse, error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+}
+
+function incompleteSpecies(metadata) {
+  return metadata?.incompleteSpecies ?? (metadata?.inProgress ? allSpecies : []);
+}
+
+function isRadeonCapture(metadata) {
+  return (metadata?.baker === undefined || metadata.baker === radeonBaker) && radeonD3D11.test(metadata?.renderer);
+}
+
+// The caller holds the lock from the metadata check through the last channel write.
+async function captureAtlases(selected, out, baker) {
+  const saved = await readCaptureMetadata(out);
+  const savedBaker = saved?.baker ?? (isRadeonCapture(saved) ? radeonBaker : undefined);
+  const hasChannels = (await readdir(out)).some(name => /-(alpha|depth)\.gz$/i.test(name));
+  if (savedBaker !== baker && (saved !== undefined || hasChannels)) {
+    throw Error(`Capture directory ${out} contains a different or unidentified baker. Use a different capture directory.`);
+  }
+  const path = join(out, 'renderer.json');
+  const writeMetadata = async metadata => {
+    await writeFile(path + '.tmp', JSON.stringify(metadata));
+    await rename(path + '.tmp', path);
+  };
+  const previousIncomplete = [...new Set(incompleteSpecies(saved))].sort();
+  let firstChannel = true;
+  const writeChannel = async (name, bytes) => {
+    if (firstChannel) {
+      await writeMetadata({
+        baker, renderer: saved?.renderer, inProgress: true,
+        incompleteSpecies: [...new Set([...previousIncomplete, ...selected])].sort()
+      });
+      firstChannel = false;
+    }
+    await writeFile(join(out, name), bytes);
+  };
+  const renderer = baker === cpuBaker
+    ? await captureCpuAtlases(selected, writeChannel)
+    : await captureRadeonAtlases(selected, out, writeChannel);
+  const remaining = previousIncomplete.filter(species => !selected.includes(species));
+  await writeMetadata(remaining.length
+    ? { baker, renderer, inProgress: true, incompleteSpecies: remaining }
+    : { baker, renderer });
+}
+
+async function readCapturedAtlases(selected, allowCpuCapture) {
+  return withCaptureLock(captureDir, async () => {
+    let metadata = await readCaptureMetadata(captureDir);
+    const incomplete = incompleteSpecies(metadata);
+    const files = await readdir(captureDir);
+    const needsCapture = selected.filter(species => !metadata || incomplete.includes(species) ||
+      ['alpha', 'depth'].some(channel => !files.includes(species + '-' + channel + '.gz')));
+    if (needsCapture.length) {
+      if (!allowCpuCapture || process.env.CUTOUT_CAPTURE_DIR || metadata?.baker === radeonBaker || isRadeonCapture(metadata)) {
+        throw Error(`Incomplete saved atlas capture at ${captureDir} for ${needsCapture.join(', ')}. Recapture before baking.`);
+      }
+      await captureAtlases(needsCapture, captureDir, cpuBaker);
+      metadata = await readCaptureMetadata(captureDir);
+    }
+    const radeon = isRadeonCapture(metadata);
+    assert(radeon || metadata?.baker === cpuBaker, 'Expected a Radeon D3D11 or deterministic CPU capture');
+    const atlases = [];
+    for (const species of selected) {
+      atlases.push(await Promise.all(['alpha', 'depth'].map(async channel =>
+        gunzipSync(await readFile(join(captureDir, species + '-' + channel + '.gz'))))));
+    }
+    return { atlases, radeon };
+  });
 }
 
 async function captureCpuAtlases(selected, writeChannel) {
@@ -155,7 +208,7 @@ async function captureRadeonAtlases(selected, out, writeChannel) {
       };`,
     }, bundle: true, minify: true, write: false,
   });
-  return withChrome(await mkdtemp(join(out, 'radeon-')), async ({ run }) => {
+  return withChrome(() => mkdtemp(join(out, 'radeon-')), async ({ run }) => {
     await run(outputFiles[0].text);
     const renderer = await run('rendererLabel');
     assert.match(renderer, radeonD3D11);
@@ -175,13 +228,6 @@ async function captureRadeonAtlases(selected, out, writeChannel) {
     return renderer;
   });
 }
-
-const captureMode = process.argv[2];
-const capturing = ['--capture', '--cpu-capture'].includes(captureMode);
-if (isMainThread && capturing) {
-  const { values } = parseArgs({ args: process.argv.slice(3), options: { 'captures-dir': { type: 'string' } } });
-  await captureAtlases(allSpecies, resolve(values['captures-dir'] ?? captureDir), captureMode === '--capture' ? radeonBaker : cpuBaker);
-} else if (isMainThread) await mkdir(work, { recursive: true });
 
 async function bundleBaker() {
   const bundle = await build({ entryPoints: ['scripts/cutout-baker.ts'], bundle: true, format: 'esm', platform: 'node', write: false });
@@ -211,18 +257,10 @@ if (!isMainThread) {
 
 async function bake(pilotOnly, selected) {
   const start = performance.now();
+  const { atlases, radeon } = await readCapturedAtlases(selected, true);
   const url = await bundleBaker(), api = await import(url);
   let cached = {};
   try { cached = await readBaked(); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  const captures = ['renderer.json', ...selected.flatMap(s => ['alpha', 'depth'].map(c => s + '-' + c + '.gz'))];
-  if (!(await Promise.all(captures.map(p => access(join(captureDir, p)).then(() => true, () => false)))).every(Boolean)) {
-    if (process.env.CUTOUT_CAPTURE_DIR) throw Error('Incomplete saved atlas capture at ' + captureDir);
-    await captureAtlases(selected, captureDir, cpuBaker);
-  }
-  const metadata = JSON.parse(await readFile(join(captureDir, 'renderer.json'), 'utf8'));
-  assert(!metadata.inProgress, 'Incomplete saved atlas capture at ' + captureDir);
-  const radeon = (metadata.baker === undefined || metadata.baker === radeonBaker) && radeonD3D11.test(metadata.renderer);
-  assert(radeon || metadata.baker === cpuBaker, 'Expected a Radeon D3D11 or deterministic CPU capture');
   const speciesData = {};
   let baseline;
   try {
@@ -230,8 +268,8 @@ async function bake(pilotOnly, selected) {
       encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe']
     }));
   } catch { baseline = null; } // Exported checkouts still produce a certificate.
-  for (const species of selected) {
-    const [a, d] = await Promise.all(['alpha', 'depth'].map(async name => gunzipSync(await readFile(join(captureDir, species + '-' + name + '.gz')))));
+  for (const [index, species] of selected.entries()) {
+    const [a, d] = atlases[index];
     const atlas = api.prepareContinuousAtlas(species, a, d);
     const allCert = api.encodeFineAtlasCertificate({ grid: 8, tileSize: 256, ...atlas.fine });
     const bound = api.decodeFineAtlasCertificate(allCert).byteLength;
@@ -419,17 +457,26 @@ async function bundleSize(source) {
   assert(raw <= 2100000 && gzip9 <= 1230000, 'Standalone HTML exceeds budget: ' + JSON.stringify({ raw, gzip9 }));
   return { raw, gzip9 };
 }
-if (isMainThread && process.argv[2] === '--clipped-control') {
+async function clippedControl() {
+  const { atlases: [[a, d]] } = await readCapturedAtlases(['broadleaf'], false);
   const api = await import(await bundleBaker());
   const baked = (await readBaked()).broadleaf;
   const row = baked.nearSplitR ? 4186 : 2394;
   const bytes = Buffer.from(baked.tangramV3Base64, 'base64').subarray(row * 20, (row + 1) * 20);
-  const a = gunzipSync(await readFile(join(captureDir, 'broadleaf-alpha.gz')));
-  const d = gunzipSync(await readFile(join(captureDir, 'broadleaf-depth.gz')));
   api.replayFrozen(bytes, a, d, true);
   console.log('The deliberately clipped row passed the coverage checker.');
 }
-if (isMainThread && !capturing && process.argv[2] !== '--clipped-control') {
+async function main() {
+  const mode = process.argv[2];
+  if (mode === '--capture' || mode === '--cpu-capture') {
+    const { values } = parseArgs({ args: process.argv.slice(3), options: { 'captures-dir': { type: 'string' } } });
+    const out = resolve(values['captures-dir'] ?? captureDir);
+    await mkdir(out, { recursive: true });
+    const baker = mode === '--capture' ? radeonBaker : cpuBaker;
+    return withCaptureLock(out, () => captureAtlases(allSpecies, out, baker));
+  }
+  await mkdir(work, { recursive: true });
+  if (mode === '--clipped-control') return clippedControl();
   const args = process.argv.slice(2), names = args.filter(a => !a.startsWith('--'));
   const usage = 'npm run bake:cutouts -- [broadleaf|conifer|windswept] [--pilot]\n' +
     'npm run bake:cutouts -- --capture|--cpu-capture [--captures-dir <dir>]';
@@ -439,3 +486,4 @@ if (isMainThread && !capturing && process.argv[2] !== '--clipped-control') {
   if (args.includes('--help')) console.log(usage + '\nSelected: ' + selected.join(', '));
   else await bake(args.includes('--pilot'), selected);
 }
+if (isMainThread) await main().catch(exitIfGamingDeferred);

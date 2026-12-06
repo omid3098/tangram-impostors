@@ -3,7 +3,7 @@ import { constants, realpathSync, statSync } from 'node:fs';
 import { mkdir, open, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { makeTemp, species, waitForApp, withChrome } from './check-cutouts.mjs';
+import { exitIfGamingDeferred, makeTemp, species, waitForApp, withChrome } from './check-cutouts.mjs';
 
 const elevations = [8, 45, 85];
 const methods = ['tangram6', 'tangramLod'];
@@ -325,24 +325,28 @@ async function pairedReport({ navigate, run, errors }, targets, schedule) {
   return { files, ...environment, schedule, measurements, passed: measurements.every(item => item.gate.passed) };
 }
 
-const schedule = focus ?? { blocks: 8, samples: 13, minSamplesPerBuild: 200, smoke: false, warmupFrames: 12 };
-const temp = await makeTemp('bench');
-const targets = Object.fromEntries(Object.keys(files).map(build => [build, join(temp, `${build}.html`)]));
-await Promise.all(Object.keys(files).map(build => instrumentBundle(files[build], targets[build], schedule)));
-const report = await withChrome(temp, browser => pairedReport(browser, targets, schedule));
+async function main() {
+  const schedule = focus ?? { blocks: 8, samples: 13, minSamplesPerBuild: 200, smoke: false, warmupFrames: 12 };
+  const temp = await makeTemp('bench');
+  const targets = Object.fromEntries(Object.keys(files).map(build => [build, join(temp, `${build}.html`)]));
+  await Promise.all(Object.keys(files).map(build => instrumentBundle(files[build], targets[build], schedule)));
+  const report = await withChrome(temp, browser => pairedReport(browser, targets, schedule));
 
-const json = JSON.stringify(report, null, 2);
-if (output) {
-  await mkdir(dirname(output), { recursive: true });
-  // Verify the opened file before truncating it in case the path changed during the benchmark.
-  const handle = await open(output, constants.O_WRONLY | constants.O_CREAT);
-  try {
-    assertSeparateOutput(await handle.stat({ bigint: true }));
-    await handle.truncate(0);
-    await handle.writeFile(`${json}\n`);
-  } finally {
-    await handle.close();
+  const json = JSON.stringify(report, null, 2);
+  if (output) {
+    await mkdir(dirname(output), { recursive: true });
+    // Verify the opened file before truncating it in case the path changed during the benchmark.
+    const handle = await open(output, constants.O_WRONLY | constants.O_CREAT);
+    try {
+      assertSeparateOutput(await handle.stat({ bigint: true }));
+      await handle.truncate(0);
+      await handle.writeFile(`${json}\n`);
+    } finally {
+      await handle.close();
+    }
   }
+  console.log(json);
+  if (!report.passed) process.exitCode = 1;
 }
-console.log(json);
-if (!report.passed) process.exitCode = 1;
+
+await main().catch(exitIfGamingDeferred);

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 292" width="540" height="292" role="img" aria-labelledby="title desc">
   <title id="title">Tangram 6+1 v3 · lookup-table row layout</title>
-  <desc id="desc">Each Tangram v3 row packs up to eight vertices into four 4-byte words plus a fifth 32-bit ear-tree word (20 bytes total; 0xFFFFFFFF falls back to a card). Each Far1 row packs three triangle vertices and a validity flag into 8 bytes (z = 0 falls back to a card). On GPU upload, each Tangram row unpacks to six RGBA16UI texels (v0, v1, v2, mask | count) for one fetch per triangle.</desc>
+  <desc id="desc">Each Tangram v3 row packs up to eight vertices into four 4-byte words plus a fifth 32-bit little-endian ear-tree word (20 bytes total): bits 0..1 store a 2-bit triCount - 3 field (0..3 for 3–6 triangles) followed by five 6-bit ear parent pairs in bits 2..31, and 0xFFFFFFFF falls back to the 2-triangle card. Each Far1 row packs three triangle vertices and a validity flag into 8 bytes (z = 0 falls back to a card). On GPU upload, each Tangram row unpacks to six RGBA16UI texels (v0, v1, v2, count | (mask &lt;&lt; 3)), one texel per triangle.</desc>
   <rect width="540" height="292" rx="8" fill="#161618"/>
   <g fill="#232328" stroke="#515159" stroke-width="1">
     <path d="M12 44h516v76H12z M115.2 44v76M218.4 44v76M321.6 44v76M424.8 44v76"/>
@@ -27,7 +27,7 @@
       <text x="166.8" y="102">x₂ y₂ x₃ y₃</text>
       <text x="270" y="102">x₄ y₄ x₅ y₅</text>
       <text x="373.2" y="102">x₆ y₆ x₇ y₇</text>
-      <text x="476.4" y="102"><tspan fill="#2dd4bf">n</tspan> e₁…e₅</text>
+      <text x="476.4" y="102"><tspan fill="#2dd4bf">t−3</tspan> e₁…e₅</text>
     </g>
     <g text-anchor="middle" fill="#bcbcc2" font-size="16">
       <text x="141" y="197">0 · A, B</text>
@@ -37,6 +37,6 @@
       <text x="141" y="226">aₓ aᵧ bₓ bᵧ</text>
       <text x="399" y="226">cₓ cᵧ <tspan fill="#2dd4bf">z</tspan> 0</text>
     </g>
-    <text x="12" y="272" font-size="13.5" fill="#94a3b8">GPU upload: unpacks to 6 × RGBA16UI / row (v₀, v₁, v₂, mask | count) · 1 fetch / tri</text>
+    <text x="12" y="272" font-size="13.5" fill="#94a3b8">GPU upload: 6 × RGBA16UI / row (v₀, v₁, v₂, count | (mask &lt;&lt; 3)) · 1 texel / tri</text>
   </g>
 </svg>
