@@ -338,9 +338,15 @@ async function lockedViewCheck() {
   try {
     for (const species of speciesNames) {
       const asset = await api.buildTreeAsset(renderer, species);
+      let reference: TreeAsset | undefined;
       try {
+        // Compare geometry against one reference: the frozen v2 build baked its atlas on the GPU.
+        // Keep v2's geometry, rows and shader, and give both versions the current live textures.
+        if (base) reference = await v3.buildTreeAsset(renderer, species);
+        const measuredAsset = reference ? { ...asset, albedoAtlas: reference.albedoAtlas,
+          normalDepthAtlas: reference.normalDepthAtlas } : asset;
         const measures = async (item: Pose, regions: Region[]) => {
-          const measured = measureView(renderer, asset, item, {}, regions);
+          const measured = measureView(renderer, measuredAsset, item, {}, regions);
           if (!('hash' in measured) || !measured.hash) throw Error('Missing reference identity digest');
           return { ...measured, hash: await measured.hash };
         };
@@ -349,6 +355,7 @@ async function lockedViewCheck() {
         const marked = species === 'broadleaf' ? await measures(markedPose, markedPose.regions) : null;
         results.push({ species, views, marked });
       } finally {
+        if (reference) disposeAsset(reference);
         disposeAsset(asset);
       }
     }

@@ -577,8 +577,15 @@ async function swiftShaderView(names) {
       star: { active: star.activeTriangles, area: star.currentShadedPct.star16,
         fallback: star.cutoutFallback, floorNote: document.querySelector('.floor-note').textContent } });
   }
+  await engine.setState({ species: 'broadleaf', singleMethod: 'tangram' });
+  const canvas = document.querySelector('#viewport-host canvas');
+  for (let i = 0; i < 40; i++) canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, cancelable: true }));
+  await frame();
+  const close = engine.snapshot;
+  const closeFallback = { reason: close.tangramFallbackReason, active: close.activeTriangles,
+    area: close.currentShadedPct.tangram6, floorNote: document.querySelector('.floor-note').textContent };
   return { rendererLabel: engine.snapshot.forestStats.rendererLabel, protocol: location.protocol,
-    width: innerWidth, height: innerHeight, dpr: devicePixelRatio, results };
+    width: innerWidth, height: innerHeight, dpr: devicePixelRatio, results, closeFallback };
 }
 
 async function fineAlphaFixture(api, html, dir) {
@@ -680,6 +687,9 @@ async function main() {
               assert.match(method.floorNote, /^Green line: tree \([\d.]+%\)$/);
             }
           }
+          const { floorNote, ...closeFallback } = result.closeFallback;
+          assert.deepEqual(closeFallback, { reason: 'guard', active: 2, area: 100 });
+          assert.match(floorNote, /close range/i);
           live.push(result);
         }
       }
