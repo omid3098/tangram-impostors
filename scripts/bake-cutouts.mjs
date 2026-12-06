@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { readFile, writeFile, mkdir, rename, access } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, mkdtemp, rename, access } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -8,14 +8,14 @@ import { execFileSync } from 'node:child_process';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { parseArgs } from 'node:util';
-import { radeonD3D11, species as allSpecies } from './check-cutouts.mjs';
+import { radeonD3D11, species as allSpecies, withChrome } from './check-cutouts.mjs';
 
 const work = resolve(process.env.CUTOUT_BAKE_WORK ?? '.agent-work/tangram-v3/tmp-s5');
 const captureDir = resolve(process.env.CUTOUT_CAPTURE_DIR ?? work);
 const workers = Math.max(1, Math.min(13, availableParallelism()));
-const captureBaker = 'deterministic-cpu';
+const cpuBaker = 'deterministic-cpu';
 
-async function captureAtlases(selected = allSpecies, out = work) {
+async function captureCpuAtlases(selected, out) {
   const { outputFiles } = await build({
     entryPoints: ['src/core/octahedral.ts'],
     platform: 'node', format: 'esm', bundle: true, minify: true, write: false,
@@ -26,14 +26,134 @@ async function captureAtlases(selected = allSpecies, out = work) {
     const { albedoBytes, normalDepthBytes } = bakeOctahedralAtlases(undefined, species);
     await writeFile(join(out, species + '-alpha.gz'), gzipSync(albedoBytes));
     await writeFile(join(out, species + '-depth.gz'), gzipSync(normalDepthBytes));
-    console.log(species, captureBaker, albedoBytes.length, 'bytes/channel');
+    console.log(species, cpuBaker, albedoBytes.length, 'bytes/channel');
   }
-  await writeFile(join(out, 'renderer.json'), JSON.stringify({ baker: captureBaker }));
+  await writeFile(join(out, 'renderer.json'), JSON.stringify({ baker: cpuBaker }));
 }
 
-if (isMainThread && process.argv[2] === '--capture') {
+async function captureRadeonAtlases(selected, out) {
+  // Replay the WebGL2 bake used for the shipped certificates, with a renderer dedicated to capture.
+  const { outputFiles } = await build({
+    stdin: { resolveDir: process.cwd(), contents: `
+      import * as THREE from 'three';
+      import { bleedAtlasEdges, hemiOctaBasis, octUVToDir } from './src/core/atlas-raster';
+      import { createProceduralTree } from './src/core/trees';
+      import { ATLAS_CELLS, ATLAS_GRID, ATLAS_SIZE, TILE_GUTTER, TILE_SIZE } from './src/core/types';
+
+      const renderer = new THREE.WebGLRenderer();
+      renderer.autoClear = false;
+      const gl = renderer.getContext();
+      const debug = gl.getExtension('WEBGL_debug_renderer_info');
+      globalThis.rendererLabel = debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : '';
+      let channels;
+      globalThis.capture = species => {
+        const { group, radius } = createProceduralTree(species);
+        const scene = new THREE.Scene();
+        scene.add(group);
+        const halfExtent = radius * (TILE_SIZE / (TILE_SIZE - 2 * TILE_GUTTER)) * 1.03;
+        const camera = new THREE.OrthographicCamera(-halfExtent, halfExtent, halfExtent, -halfExtent, 0.1, 6);
+        const target = new THREE.WebGLRenderTarget(ATLAS_SIZE, ATLAS_SIZE, {
+          count: 2, type: THREE.UnsignedByteType, format: THREE.RGBAFormat,
+          depthBuffer: true, stencilBuffer: false, generateMipmaps: false,
+        });
+        const material = new THREE.ShaderMaterial({
+          side: THREE.DoubleSide, vertexColors: true, blending: THREE.NoBlending, glslVersion: THREE.GLSL3,
+          uniforms: { forward: { value: new THREE.Vector3() }, halfExtent: { value: halfExtent } },
+          vertexShader: \`
+            varying vec3 vColorBake, vNormalBake, vWorld;
+            void main() {
+              vWorld = (modelMatrix * vec4(position,1.)).xyz;
+              vNormalBake = mat3(modelMatrix) * normal;
+              vColorBake = color;
+              gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.);
+            }\`,
+          fragmentShader: \`
+            uniform vec3 forward;
+            uniform float halfExtent;
+            varying vec3 vColorBake, vNormalBake, vWorld;
+            layout(location = 0) out vec4 albedo;
+            layout(location = 1) out vec4 normalDepth;
+            void main() {
+              vec3 n = normalize(vNormalBake) * (gl_FrontFacing ? 1. : -1.);
+              albedo = vec4(vColorBake, 1.);
+              normalDepth = vec4(n * .5 + .5, .5 + .5 * dot(vWorld, forward) / halfExtent);
+            }\`,
+        });
+        scene.overrideMaterial = material;
+        const albedo = new Uint8Array(ATLAS_SIZE * ATLAS_SIZE * 4);
+        const normalDepth = new Uint8Array(albedo.length);
+        try {
+          renderer.setRenderTarget(target);
+          renderer.state.buffers.color.setMask(true);
+          renderer.state.buffers.depth.setMask(true);
+          gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
+          gl.clearBufferfv(gl.COLOR, 1, [0.5, 0.5, 1, 0.5]);
+          renderer.clear(false, true, false);
+          for (let gy = 0; gy < ATLAS_GRID; gy++) for (let gx = 0; gx < ATLAS_GRID; gx++) {
+            const { forward, up } = hemiOctaBasis(octUVToDir(gx / ATLAS_CELLS, gy / ATLAS_CELLS));
+            camera.position.copy(forward).multiplyScalar(3);
+            camera.up.copy(up);
+            camera.lookAt(0, 0, 0);
+            material.uniforms.forward.value.copy(forward);
+            target.viewport.set(gx * TILE_SIZE, gy * TILE_SIZE, TILE_SIZE, TILE_SIZE);
+            target.scissorTest = true;
+            target.scissor.set(gx * TILE_SIZE + TILE_GUTTER, gy * TILE_SIZE + TILE_GUTTER,
+              TILE_SIZE - 2 * TILE_GUTTER, TILE_SIZE - 2 * TILE_GUTTER);
+            renderer.setRenderTarget(target);
+            renderer.render(scene, camera);
+          }
+          renderer.readRenderTargetPixels(target, 0, 0, ATLAS_SIZE, ATLAS_SIZE, albedo);
+          gl.readBuffer(gl.COLOR_ATTACHMENT1);
+          renderer.readRenderTargetPixels(target, 0, 0, ATLAS_SIZE, ATLAS_SIZE, normalDepth);
+        } finally {
+          renderer.setRenderTarget(null);
+          target.dispose();
+          material.dispose();
+          for (const mesh of group.children) {
+            mesh.geometry.dispose();
+            mesh.material.dispose();
+          }
+        }
+        bleedAtlasEdges(albedo, normalDepth);
+        channels = [albedo, normalDepth];
+        return albedo.length;
+      };
+      globalThis.chunk = (channel, offset, length) => {
+        const bytes = channels[channel].subarray(offset, offset + length);
+        let value = '';
+        for (let i = 0; i < bytes.length; i += 8192) value += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        return btoa(value);
+      };`,
+    }, bundle: true, minify: true, write: false,
+  });
+  await mkdir(out, { recursive: true });
+  await withChrome(await mkdtemp(join(out, 'radeon-')), async ({ run }) => {
+    await run(outputFiles[0].text);
+    const renderer = await run('rendererLabel');
+    assert.match(renderer, radeonD3D11);
+    for (const species of selected) {
+      const length = await run(`capture(${JSON.stringify(species)})`);
+      const chunkSize = 1024 * 1024;
+      const channel = Buffer.alloc(length);
+      for (const [index, name] of ['alpha', 'depth'].entries()) {
+        for (let offset = 0; offset < length; offset += chunkSize) {
+          const result = await run(`chunk(${index},${offset},${chunkSize})`);
+          Buffer.from(result, 'base64').copy(channel, offset);
+        }
+        await writeFile(join(out, species + '-' + name + '.gz'), gzipSync(channel));
+      }
+      console.log(species, renderer, length, 'bytes/channel');
+    }
+    await writeFile(join(out, 'renderer.json'), JSON.stringify({ renderer }));
+  });
+}
+
+const captureMode = process.argv[2];
+const capturing = ['--capture', '--cpu-capture'].includes(captureMode);
+if (isMainThread && capturing) {
   const { values } = parseArgs({ args: process.argv.slice(3), options: { 'captures-dir': { type: 'string' } } });
-  await captureAtlases(allSpecies, resolve(values['captures-dir'] ?? captureDir));
+  const capture = captureMode === '--capture' ? captureRadeonAtlases : captureCpuAtlases;
+  await capture(allSpecies, resolve(values['captures-dir'] ?? captureDir));
 } else if (isMainThread) await mkdir(work, { recursive: true });
 
 async function bundleBaker() {
@@ -70,11 +190,11 @@ async function bake(pilotOnly, selected) {
   const captures = ['renderer.json', ...selected.flatMap(s => ['alpha', 'depth'].map(c => s + '-' + c + '.gz'))];
   if (!(await Promise.all(captures.map(p => access(join(captureDir, p)).then(() => true, () => false)))).every(Boolean)) {
     if (process.env.CUTOUT_CAPTURE_DIR) throw Error('Incomplete saved atlas capture at ' + captureDir);
-    await captureAtlases(selected);
+    await captureCpuAtlases(selected, captureDir);
   }
   const metadata = JSON.parse(await readFile(join(captureDir, 'renderer.json'), 'utf8'));
-  if (metadata.baker === undefined) assert.match(metadata.renderer, radeonD3D11);
-  else assert.equal(metadata.baker, captureBaker);
+  const radeon = metadata.baker !== cpuBaker && radeonD3D11.test(metadata.renderer);
+  assert(radeon || metadata.baker === cpuBaker, 'Expected a Radeon D3D11 or deterministic CPU capture');
   const speciesData = {};
   let baseline;
   try {
@@ -112,7 +232,7 @@ async function bake(pilotOnly, selected) {
     }
     speciesData[species] = { atlas, a, d, compact, previous, packed, previousWidth };
     console.log(JSON.stringify({
-      species, maximumFineBytes: bound, CPU: true, Radeon: true,
+      species, maximumFineBytes: bound, CPU: true, Radeon: radeon,
       differentAlpha: atlas.fine.differentAlpha, differentDepth: atlas.fine.differentDepth
     }));
   }
@@ -216,7 +336,7 @@ async function bake(pilotOnly, selected) {
       area: sum('area') / rows.length, support: sum('support') / rows.length, witness: sum('witness') / rows.length, v2Area, continuousExcess: (sum('support') - sum('witness')) / rows.length,
       minClearance: min('clearance'), fineCertificateBytes, fineBase64: fineCert.fineAlphaBase64.length + fineCert.fineDepthBase64.length,
       tangramBytes: bytes.length, tangramBase64: entries[species].tangramV3Base64.length, legacyBytes: compact.length,
-      minAngle: min('angle'), minGuardAngle: min('guardAngle'), CPU: true, Radeon: true, frozenPixels: sum('frozenPixels')
+      minAngle: min('angle'), minGuardAngle: min('guardAngle'), CPU: true, Radeon: radeon, frozenPixels: sum('frozenPixels')
     };
     if (species === 'broadleaf') report.frozenRadeonPixels = api.replayFrozen(bytes.subarray(4186*20,4187*20), a, d);
     reports.push(report); console.log(JSON.stringify(report));
@@ -281,9 +401,10 @@ if (isMainThread && process.argv[2] === '--clipped-control') {
   api.replayFrozen(bytes, a, d, true);
   console.log('The deliberately clipped row passed the coverage checker.');
 }
-if (isMainThread && !['--capture', '--clipped-control'].includes(process.argv[2])) {
+if (isMainThread && !capturing && process.argv[2] !== '--clipped-control') {
   const args = process.argv.slice(2), names = args.filter(a => !a.startsWith('--'));
-  const usage = 'npm run bake:cutouts -- [broadleaf|conifer|windswept] [--pilot]';
+  const usage = 'npm run bake:cutouts -- [broadleaf|conifer|windswept] [--pilot]\n' +
+    'npm run bake:cutouts -- --capture|--cpu-capture [--captures-dir <dir>]';
   assert(names.length <= 1 && names.every(s => allSpecies.includes(s)) &&
     args.every(a => names.includes(a) || ['--pilot','--help'].includes(a)), usage);
   const selected = names.length ? names : allSpecies;

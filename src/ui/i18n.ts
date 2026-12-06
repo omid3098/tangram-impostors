@@ -397,9 +397,9 @@ const FA_STRINGS: Strings = {
               return `جدول فشردهٔ تانگرام برای حالت «ترکیب + عمق» تأیید شده؛ با خاموش شدن هرکدوم، خودکار به کارت کامل ${isoToken('۲', 'fa')} مثلثی برمی‌گرده تا هیچ برگی بریده نشه.`;
             }
             if (fallbackReason === 'invalid') {
-              return `ورق زندهٔ این کارت گرافیک با برش تأییدشده فرق داره؛ تانگرام خودکار یه کارت کامل ${isoToken('۲', 'fa')} مثلثی رو نشون می‌ده تا هیچ برگی بریده نشه.`;
+              return `تأیید برش انجام نشد یا رد شد؛ تانگرام خودکار یه کارت کامل ${isoToken('۲', 'fa')} مثلثی رو نشون می‌ده تا هیچ برگی بریده نشه.`;
             }
-            return `توی این فاصلهٔ نزدیک یا کادر کوچیک، تانگرام خودکار به کارت کامل ${isoToken('۲', 'fa')} مثلثی برمی‌گرده تا هیچ برگی بریده نشه.`;
+            return `چون این نما بیرون از محدودهٔ تأییدشدهٔ دوربین یا اندازهٔ کادره، تانگرام خودکار به کارت کامل ${isoToken('۲', 'fa')} مثلثی برمی‌گرده تا هیچ برگی بریده نشه.`;
           }
           const tris = Math.max(3, Math.min(6, Math.round(activeTris ?? 6)));
           if (tris < 6) {
@@ -462,7 +462,7 @@ const FA_STRINGS: Strings = {
         return `${base} · کارت ${isoToken('۲', 'fa')} مثلثی توی نمای نزدیک`;
       }
       if (fallbackReason === 'invalid') {
-        return `${base} · کارت ${isoToken('۲', 'fa')} مثلثی (تأییدنشده روی گرافیک)`;
+        return `${base} · کارت ${isoToken('۲', 'fa')} مثلثی (برش تأیید نشد)`;
       }
       return base;
     },
@@ -588,9 +588,9 @@ const FA_STRINGS: Strings = {
         return `کارت پشتیبان ${isoToken('۲', 'fa')} مثلثی فعاله چون ترکیب یا عمق خاموشه؛ جدول فشردهٔ ${isoToken('۳–۶', 'fa')} مثلثی فقط برای «ترکیب + عمق» تأیید شده.`;
       }
       if (reason === 'invalid') {
-        return `چون ورق زندهٔ این کارت گرافیک تأیید نشده، کارت امن ${isoToken('۲', 'fa')} مثلثی فعاله و حاشیه‌های جدول برش اعمال نمی‌شن.`;
+        return `چون تأیید برش انجام نشد یا رد شد، کارت امن ${isoToken('۲', 'fa')} مثلثی فعاله و حاشیه‌های جدول برش اعمال نمی‌شن.`;
       }
-      return `توی این نمای نزدیک یا کادر کوچیک، کارت امن ${isoToken('۲', 'fa')} مثلثی فعاله؛ با دور شدن دوربین، برش ${isoToken('۳–۶', 'fa')} مثلثی برمی‌گرده.`;
+      return `چون این نما بیرون از محدودهٔ تأییدشدهٔ دوربین یا اندازهٔ کادره، کارت امن ${isoToken('۲', 'fa')} مثلثی فعاله و حاشیه‌های جدول برش اعمال نمی‌شن.`;
     },
     limitsHeading: 'نکته‌های مهم قبل از استفاده',
     get limits(): [string, string, string] {
@@ -704,9 +704,9 @@ const EN_STRINGS: Strings = {
               return 'Tangram’s tight table is certified for Blend + Parallax; with either off, it falls back safely to a 2-triangle card so nothing clips.';
             }
             if (fallbackReason === 'invalid') {
-              return 'This GPU’s live 64-angle sheet differs from the certified bake, so Tangram uses a safe 2-triangle full card so nothing clips.';
+              return 'This cutout is unverified because verification was unavailable or did not pass, so Tangram uses a safe 2-triangle full card so nothing clips.';
             }
-            return 'At this close range or small viewport, Tangram falls back safely to a 2-triangle full card so nothing clips.';
+            return 'Outside the certified camera or viewport limits, Tangram falls back safely to a 2-triangle full card so nothing clips.';
           }
           const tris = Math.max(3, Math.min(6, Math.round(activeTris ?? 6)));
           if (tris < 6) {
@@ -771,7 +771,7 @@ const EN_STRINGS: Strings = {
         return `${base} · 2-tri safe card at close range`;
       }
       if (fallbackReason === 'invalid') {
-        return `${base} · 2-tri card (unverified on this GPU)`;
+        return `${base} · 2-tri card (cutout unverified)`;
       }
       return base;
     },
@@ -899,9 +899,9 @@ const EN_STRINGS: Strings = {
         return '2-triangle safe card active while Blend or Parallax is off — the tight 3–6 tri table is certified for Blend + Parallax.';
       }
       if (reason === 'invalid') {
-        return '2-triangle safe card active because this GPU’s live sheet is unverified — baked cutout margins are not in use.';
+        return '2-triangle safe card active because this cutout is unverified (verification was unavailable or did not pass) — baked cutout margins are not in use.';
       }
-      return '2-triangle safe card active at close range or small viewport — tight table margins resume as you zoom out.';
+      return '2-triangle safe card active because this view is outside the certified camera or viewport limits — baked cutout margins are not in use.';
     },
     limitsHeading: 'Honest Limits',
     get limits(): [string, string, string] {

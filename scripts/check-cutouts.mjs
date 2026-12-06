@@ -710,6 +710,7 @@ async function main() {
         for (const row of rows) {
           assert(row.tangramAssetValid === true && row.samples > 0 && row.missingSamples === 0, JSON.stringify(row));
           if (row.method === 'tangram') assert([3, 4, 5, 6].includes(row.activeTriangles), JSON.stringify(row));
+          else assert(row.starFootprintSamples > 0 && row.starFootprintSamples < row.cardFootprintSamples, JSON.stringify(row));
         }
       }
       assert(report.coverage.clippedSamples > 0, 'MSAA sample-identity controls did not discriminate clipping');
@@ -810,8 +811,9 @@ async function main() {
       assert.deepEqual(smoke, { triangles: 2, area: 100, samePixels: true, rendered: true, tangramFallbackActive: true,
         tangramFallbackReason: 'invalid', pipelineOpen: true, verifiedBadgeVisible: false });
       assert.match(rendererLabel, driver === 'swiftshader' ? swiftShader : radeonD3D11);
+      assert.match(floorNote, /unverified/i);
+      for (const note of [pipelineNote, diagnosticNote]) assert.match(note, /verification was unavailable or did not pass/i);
       for (const note of [floorNote, pipelineNote, diagnosticNote]) {
-        assert.match(note, /unverified|differs from the certified bake/i);
         assert.doesNotMatch(note, /close range|small viewport/i);
       }
       if (plan) {

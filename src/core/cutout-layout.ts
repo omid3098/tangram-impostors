@@ -248,9 +248,10 @@ export function effectiveTangram(row: TangramRow, rowIndex: number, opts: {
   let reason: TangramFallbackReason = 'none';
   if (!blend || !parallax) reason = 'mode';
   else if (isShadow) reason = 'invalid';
-  else if (!Number.isFinite(cardGuard) || exceedsCertifiedCardGuard(cardGuard) || (validAsset && !inDomain)) reason = 'guard';
-  else if (!validAsset || !inDomain || !row.valid || !Number.isInteger(rowIndex)
-    || rowIndex < 0 || rowIndex >= (opts.rowCount ?? TANGRAM_TOTAL_ROWS)) reason = 'invalid';
+  else if (!validAsset) reason = 'invalid';
+  else if (!inDomain || !Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= (opts.rowCount ?? TANGRAM_TOTAL_ROWS)) reason = 'guard';
+  else if (!row.valid) reason = 'invalid';
+  else if (!Number.isFinite(cardGuard) || exceedsCertifiedCardGuard(cardGuard)) reason = 'guard';
   const useCardFallback = reason !== 'none';
   return { useCardFallback, reason, activeTriangles: useCardFallback ? 2 : row.triCount, rowIndex, cardGuard };
 }

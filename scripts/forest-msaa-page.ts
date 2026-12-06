@@ -191,7 +191,9 @@ function measureView(renderer: THREE.WebGLRenderer, asset: TreeAsset, pose: Pose
       const clippedSamples = draw(red, mesh('card', 'black', true));
       if (identicalCardSamples || !clippedSamples) throw Error('MSAA sample-identity controls did not discriminate clipping');
       const legacyMissing = Object.fromEntries((['far1', 'star', 'strips'] as const).map(method => [method, draw(red, mesh(method, 'black'))]));
-      return { ...measurements, identicalCardSamples, clippedSamples, legacyMissing };
+      const starFootprintSamples = draw(mesh('star', 'union'));
+      const cardFootprintSamples = draw(mesh('card', 'union'));
+      return { ...measurements, identicalCardSamples, clippedSamples, legacyMissing, starFootprintSamples, cardFootprintSamples };
     }
     return measurements;
   } finally {
@@ -316,7 +318,8 @@ async function swiftShaderCheck(injectClip = false) {
           results.push({ ...row, method: 'tangram', activeTriangles, missingSamples });
           if ('legacyMissing' in check && check.legacyMissing) {
             clippedSamples += check.clippedSamples;
-            results.push({ ...row, method: 'star', missingSamples: check.legacyMissing.star });
+            results.push({ ...row, method: 'star', missingSamples: check.legacyMissing.star,
+              starFootprintSamples: check.starFootprintSamples, cardFootprintSamples: check.cardFootprintSamples });
           }
         }
       } finally {
