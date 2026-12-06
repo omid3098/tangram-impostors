@@ -2,7 +2,7 @@
 
 **Tangram 6+1 v3** cuts empty transparent overdraw on octahedral tree impostors with fitted polygons of 3 to 6 triangles. Each view uses 5 to 8 free vertices, with no triangle angle below 18°. The renderer falls back to a safe 2-triangle card when the fit is uncertified or the camera gets too close. **Far1** is a 1-triangle level of detail for trees under 18 pixels tall on screen.
 
-**[Try the live WebGL2 demo (v1)](https://www.omid-saadat.com/demos/tangram-impostors/?lang=en&theme=dark)** · **[Read the interactive write-up and engine recipe (v1)](https://www.omid-saadat.com/writing/tangram-impostors/)** ([فارسی (v1)](https://www.omid-saadat.com/writing/tangram-impostors-fa/))
+**[Try the live WebGL2 demo (v3)](https://www.omid-saadat.com/demos/tangram-impostors-v3/?lang=en&theme=dark)** · **[Read the interactive write-up and engine recipe](https://www.omid-saadat.com/writing/tangram-impostors-v3/)** ([فارسی](https://www.omid-saadat.com/writing/tangram-impostors-v3-fa/))
 
 ![A cyan wireframe of six fitted triangles around a Broadleaf tree](docs/cover.jpg)
 
